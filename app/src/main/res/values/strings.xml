@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">汽水音乐 TV</string>
+    <string name="about_app">关于本应用</string>
+    <string name="app_version">版本 %1$s</string>
+</resources>
