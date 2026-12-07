@@ -1,0 +1,218 @@
+package com.earthpanda.qishuimusictv
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
+
+internal data class Artist(val id: String, val name: String, val image: String)
+internal data class Track(
+    val id: String, val title: String, val artists: List<Artist>, val cover: String,
+    val durationMs: Long, val vip: Boolean,
+) {
+    val artistName: String get() = artists.joinToString(" / ") { it.name }.ifBlank { "未知歌手" }
+}
+internal data class Mode(val id: Long, val title: String, val image: String, val iconKey: String)
+internal data class Chart(val id: String, val title: String, val subtitle: String, val cover: String = "")
+internal data class SodaPlaylist(val id: String, val title: String, val count: Int, val cover: String)
+internal data class Stream(val url: String, val preview: Boolean?, val lyrics: String)
+
+/** Read-only public Soda endpoints. No other platform is used as a fallback. */
+internal class SodaRepository {
+    private data class Entry(val time: Long, val body: JSONObject)
+    private val cache = ConcurrentHashMap<String, Entry>()
+    private val base = "https://api.qishui.com/luna"
+    private val params = "aid=386088&device_platform=web"
+
+    val charts = listOf(
+        Chart("7036274230471712007", "热歌榜", "大家正在听"),
+        Chart("7060812597884869927", "新歌榜", "发现近期新歌"),
+        Chart("7061475546400005410", "欧美榜", "欧美热门音乐"),
+        Chart("7415959718721494311", "音乐人歌曲榜", "发现音乐人"),
+    )
+
+    fun chart(id: String): List<Track> {
+        val result = request("$base/charts/$id?$params").optJSONObject("chart")
+            ?: error("榜单暂时不可用")
+        val ranks = result.optJSONArray("track_ranks") ?: JSONArray()
+        return (0 until ranks.length()).mapNotNull { index ->
+            ranks.optJSONObject(index)?.optJSONObject("track")?.let(::track)
+        }.also { if (it.isEmpty()) error("榜单暂时没有歌曲") }
+    }
+
+    fun chartInfo(chart: Chart): Chart {
+        val data = request("$base/charts/${chart.id}?$params").optJSONObject("chart") ?: error("榜单暂时不可用")
+        val style = data.optJSONObject("style")
+        return Chart(chart.id, data.optString("title").ifBlank { chart.title },
+            style?.optString("desc").orEmpty().ifBlank { chart.subtitle }, image(style?.optJSONObject("bg_url")))
+    }
+
+    fun recommendations(): List<SodaPlaylist> {
+        val blocks = request("$base/pc/discover/mix?$params", "{}").optJSONArray("inner_block") ?: JSONArray()
+        val result = mutableListOf<SodaPlaylist>()
+        for (i in 0 until blocks.length()) {
+            val resources = blocks.optJSONObject(i)?.optJSONArray("resources") ?: continue
+            for (j in 0 until resources.length()) {
+                val playlist = resources.optJSONObject(j)?.optJSONObject("entity")?.optJSONObject("playlist") ?: continue
+                val id = playlist.optString("id")
+                val title = playlist.optString("public_title").ifBlank { playlist.optString("title") }
+                val cover = image(playlist.optJSONObject("url_cover"))
+                if (id.isNotBlank() && title.isNotBlank() && cover.isNotBlank()) {
+                    result += SodaPlaylist(id, title, playlist.optInt("count_tracks"), cover)
+                }
+            }
+        }
+        return result.distinctBy { it.id }.also { if (it.isEmpty()) error("暂时没有推荐歌单") }
+    }
+
+    fun playlist(playlist: SodaPlaylist): List<Track> {
+        val result = mutableListOf<Track>()
+        var cursor = "0"
+        val seen = mutableSetOf<String>()
+        repeat(10) {
+            if (!seen.add(cursor)) return@repeat
+            val response = request("$base/pc/playlist/detail?$params&playlist_id=${encode(playlist.id)}&cursor=${encode(cursor)}&count=50&cnt=50")
+            val items = response.optJSONArray("media_resources") ?: JSONArray()
+            for (i in 0 until items.length()) {
+                items.optJSONObject(i)?.optJSONObject("entity")?.optJSONObject("track_wrapper")
+                    ?.optJSONObject("track")?.let(::track)?.let(result::add)
+            }
+            val next = response.optString("next_cursor")
+            if (!response.optBoolean("has_more") || next.isBlank() || next == cursor) return result.distinctBy { it.id }
+                .also { if (it.isEmpty()) error("歌单暂时没有可用歌曲") }
+            cursor = next
+        }
+        return result.distinctBy { it.id }.also { if (it.isEmpty()) error("歌单暂时没有可用歌曲") }
+    }
+
+    fun modes(): List<Mode> {
+        val response = request("$base/pc/feed/mode?$params", "{}")
+        val blocks = response.optJSONArray("feed_mode_block") ?: JSONArray()
+        val result = mutableListOf<Mode>()
+        for (i in 0 until blocks.length()) {
+            val modes = blocks.optJSONObject(i)?.optJSONArray("feed_mode") ?: continue
+            for (j in 0 until modes.length()) {
+                val item = modes.optJSONObject(j) ?: continue
+                val scene = item.optJSONObject("entity")?.optJSONObject("feed_scene_mode") ?: continue
+                val id = scene.optLong("scene_mode_id", -1)
+                val title = item.optString("text")
+                if (id >= 0 && title.isNotBlank()) result += Mode(id, title, image(item.optJSONObject("url_info")), scene.optString("sub_queue_type"))
+            }
+        }
+        return result.distinctBy { it.id }.also { if (it.isEmpty()) error("听歌类型暂时不可用") }
+    }
+
+    fun feed(mode: Mode?): List<Track> {
+        val preference = if (mode == null) JSONObject().put("preference_mode", "recommend")
+            else JSONObject().put("scene_mode_id", mode.id)
+        val body = JSONObject().put("played_media", JSONArray()).put("is_first_request", true)
+            .put("is_did_first_request", true).put("feed_counts", JSONObject().put("mix_session_count", 1))
+            .put("feed_preference", preference).put("count", 20)
+        val items = request("$base/pc/feed/song-tab?$params", body.toString(), cacheable = false)
+            .optJSONArray("items") ?: JSONArray()
+        return (0 until items.length()).mapNotNull { index ->
+            items.optJSONObject(index)?.optJSONObject("entity")?.optJSONObject("track_wrapper")
+                ?.optJSONObject("track")?.let(::track)
+        }.distinctBy { it.id }.also { if (it.isEmpty()) error("暂时没有获取到歌曲") }
+    }
+
+    fun artistTracks(id: String): List<Track> {
+        val response = request("$base/pc/artists/${encode(id)}/tracks?$params&count=30&cursor=0")
+        val items = response.optJSONArray("tracks") ?: JSONArray()
+        return (0 until items.length()).mapNotNull { items.optJSONObject(it)?.let(::track) }
+            .also { if (it.isEmpty()) error("暂时没有获取到歌手歌曲") }
+    }
+
+    fun search(keyword: String): List<Track> {
+        val response = request("$base/search/track?$params&q=${encode(keyword)}&cursor=0&count=20", cacheable = false)
+        val groups = response.optJSONArray("result_groups") ?: error("搜索暂时不可用，请稍后重试")
+        val tracks = mutableListOf<Track>()
+        for (i in 0 until groups.length()) {
+            val data = groups.optJSONObject(i)?.optJSONArray("data") ?: continue
+            for (j in 0 until data.length()) {
+                data.optJSONObject(j)?.optJSONObject("entity")?.optJSONObject("track")?.let(::track)?.let(tracks::add)
+            }
+        }
+        return tracks.distinctBy { it.id }
+    }
+
+    fun stream(song: Track): Stream {
+        val data = request("https://beta-luna.douyin.com/luna/h5/seo_track?track_id=${encode(song.id)}&device_platform=web", cacheable = false)
+        val player = data.optJSONObject("track_player") ?: error("暂时无法获取播放信息")
+        val modelValue = player.opt("video_model")
+        val model = when (modelValue) {
+            is JSONObject -> modelValue
+            is String -> runCatching { JSONObject(modelValue) }.getOrNull()
+            else -> null
+        } ?: error("暂时无法获取播放信息")
+        if (model.optString("media_type") != "audio") error("暂不支持此内容")
+        val videos = model.optJSONArray("video_list") ?: JSONArray()
+        val choices = (0 until videos.length()).mapNotNull { videos.optJSONObject(it) }
+            .filter { item ->
+                val url = item.optString("main_url")
+                val meta = item.optJSONObject("video_meta")
+                url.startsWith("https://") && item.optJSONObject("encrypt_info") == null &&
+                    meta?.optJSONObject("encrypt_info") == null && item.optString("play_auth").isBlank()
+            }
+        val best = choices.maxByOrNull { it.optJSONObject("video_meta")?.optLong("bitrate") ?: 0 }
+            ?: error("这首歌暂时无法播放")
+        val seconds = model.optDouble("video_duration", 0.0)
+        val preview = if (seconds > 0 && song.durationMs > 0) seconds * 1000 < song.durationMs - 5000 else null
+        return Stream(best.optString("main_url"), preview, data.optJSONObject("lyric")?.optString("content").orEmpty())
+    }
+
+    private fun track(value: JSONObject): Track? {
+        val id = value.optString("id")
+        val title = value.optString("name")
+        if (id.isBlank() || title.isBlank()) return null
+        val array = value.optJSONArray("artists") ?: JSONArray()
+        val artists = (0 until array.length()).mapNotNull { i ->
+            val item = array.optJSONObject(i) ?: return@mapNotNull null
+            val name = item.optString("name")
+            if (name.isBlank()) null else Artist(item.optString("id"), name, image(item.optJSONObject("url_avatar")))
+        }
+        return Track(id, title, artists, image(value.optJSONObject("album")?.optJSONObject("url_cover")),
+            value.optLong("duration"), value.optJSONObject("label_info")?.optBoolean("only_vip_playable") == true)
+    }
+
+    private fun image(value: JSONObject?): String {
+        if (value == null) return ""
+        val uri = value.optString("uri")
+        val root = value.optJSONArray("urls")?.optString(0).orEmpty()
+        if (root.isBlank()) return ""
+        if (uri.isBlank() || root.contains(uri) || !root.endsWith('/')) return root
+        val template = value.optString("template_prefix")
+        return if (template.isBlank()) "$root$uri~c5_300x300.jpg" else "$root$uri~$template-resize:300:300.jpg"
+    }
+
+    private fun encode(value: String) = URLEncoder.encode(value, "UTF-8")
+
+    private fun request(url: String, body: String? = null, cacheable: Boolean = true): JSONObject {
+        val key = "$url|${body.orEmpty()}"
+        val now = System.currentTimeMillis()
+        cache[key]?.takeIf { cacheable && now - it.time < 5 * 60_000 }?.let { return it.body }
+        val connection = URL(url).openConnection() as HttpURLConnection
+        try {
+            connection.connectTimeout = 8_000
+            connection.readTimeout = 10_000
+            connection.setRequestProperty("User-Agent", "Mozilla/5.0")
+            if (body != null) {
+                connection.requestMethod = "POST"
+                connection.doOutput = true
+                connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            }
+            if (connection.responseCode !in 200..299) error("网络请求失败，请稍后重试")
+            val text = connection.inputStream.bufferedReader().use { it.readText() }
+            if (text.isBlank()) error("服务暂时没有返回数据，请稍后重试")
+            val json = JSONObject(text)
+            if (json.optInt("status_code", 0) != 0) error("服务暂时不可用，请稍后重试")
+            if (cacheable) cache[key] = Entry(now, json)
+            return json
+        } finally {
+            connection.disconnect()
+        }
+    }
+}

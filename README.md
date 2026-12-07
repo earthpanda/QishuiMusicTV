@@ -1,6 +1,10 @@
 # 汽水音乐 TV
 
-Android TV 工程，使用 Kotlin、XML、ViewBinding 和 AndroidX Leanback。支持从电视桌面横屏启动，可用遥控器聚焦并打开版本信息。此版本为工程起点，曲库、账号和播放功能待接入。
+Android TV 工程，使用 Kotlin 和 AndroidX Leanback。当前提供听歌模式、推荐歌单、排行榜、新歌榜、歌手和搜索入口，内容来自汽水音乐接口；不接入其他平台。列表使用 Leanback RecyclerView，场景图标优先匹配本地资源，新场景显示通用音乐图标。
+
+当前版本可读取公开榜单、听歌模式和推荐歌单，并尝试播放汽水公开接口返回的音频；用户登录、会员整曲及 MV 尚未完成。搜索和播放可用性受上游接口、曲目权益及网络影响。歌手入口目前基于热歌榜返回的歌手，点击后读取独立的歌手歌曲接口，不代表完整歌手目录。
+
+播放使用 `com.ai.media:playback-android:0.1.2`，以 `sdk-maven/` 内的 Maven 产物接入。接口取流及 SDK 的实际播放效果需分别验证。场景图标来自 SodaM，来源与上游声明见 [第三方说明](third-party/SodaM/README.md)。
 
 ## 构建
 
