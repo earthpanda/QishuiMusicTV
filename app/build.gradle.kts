@@ -12,7 +12,30 @@ val designHeight = designProperties.getProperty("design.height").toInt().also { 
 val playbackSdkDir = rootProject.layout.projectDirectory.dir("../PlaybackSDK").asFile
 fun buildPlaybackSdk(variant: String) = tasks.register<Exec>("buildPlaybackSdk$variant") {
     workingDir(playbackSdkDir)
-    val args = listOf(":android:assemble$variant", "--no-daemon", "-Pkotlin.compiler.execution.strategy=in-process")
+    inputs.files(fileTree(playbackSdkDir) {
+        include("android/src/**", "android/*.gradle*", "android/consumer-rules.pro")
+        include("*.gradle*", "gradle.properties", "local.properties", "gradlew*", "gradle/**", "upstream.lock.json")
+        include("third_party/**", "tools/**", ".upstream/android/**", ".upstream/java/**", ".upstream/assets/**")
+        exclude("**/build/**", "**/.gradle/**", "**/.git/**")
+    })
+    inputs.property("javaHome", System.getProperty("java.home"))
+    inputs.property("androidHome", System.getenv("ANDROID_HOME") ?: "")
+    val userGradleProperties = File(System.getenv("GRADLE_USER_HOME") ?: "${System.getProperty("user.home")}/.gradle", "gradle.properties")
+    if (userGradleProperties.exists()) inputs.file(userGradleProperties)
+    val sdkProperties = Properties().apply {
+        listOf(playbackSdkDir.resolve("gradle.properties"), userGradleProperties).filter { it.isFile }.forEach { file ->
+            file.inputStream().use { load(it) }
+        }
+    }
+    val projectEnvironment = System.getenv().filterKeys { it.startsWith("ORG_GRADLE_PROJECT_") }
+    inputs.properties(projectEnvironment)
+    // A custom GStreamer tree may be outside the SDK directory; let the SDK inspect it each time.
+    outputs.upToDateWhen {
+        sdkProperties.getProperty("gstreamerAndroidRoot") == null &&
+            projectEnvironment["ORG_GRADLE_PROJECT_gstreamerAndroidRoot"] == null
+    }
+    outputs.file(playbackSdkDir.resolve("android/build/outputs/aar/android-${variant.lowercase()}.aar"))
+    val args = listOf(":android:assemble$variant", "--no-daemon", "--max-workers=2", "-Pkotlin.compiler.execution.strategy=in-process")
     if (System.getProperty("os.name").startsWith("Windows", ignoreCase = true)) {
         commandLine(listOf("cmd", "/c", "gradlew.bat") + args)
     } else {

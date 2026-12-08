@@ -1,9 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<selector xmlns:android="http://schemas.android.com/apk/res/android">
-    <item android:state_focused="true">
-        <shape android:shape="oval"><size android:width="10pt" android:height="10pt" /><solid android:color="#9ECFF2" /></shape>
-    </item>
-    <item>
-        <shape android:shape="oval"><size android:width="6pt" android:height="6pt" /><solid android:color="#9ECFF2" /></shape>
-    </item>
-</selector>

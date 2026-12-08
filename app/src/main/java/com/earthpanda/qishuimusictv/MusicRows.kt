@@ -46,13 +46,21 @@ internal fun View.tvFocus(nav: Boolean = false, scale: Float = 1.05f, selected: 
 
 internal fun View.marqueeOnFocus(title: TextView) {
     title.setSingleLine(true)
-    title.ellipsize = TextUtils.TruncateAt.MARQUEE
     title.marqueeRepeatLimit = -1
+    fun update(focused: Boolean) {
+        title.isSelected = focused
+        title.ellipsize = if (focused) TextUtils.TruncateAt.MARQUEE else TextUtils.TruncateAt.END
+    }
     val previous = onFocusChangeListener
     setOnFocusChangeListener { view, focused ->
         previous?.onFocusChange(view, focused)
-        title.isSelected = focused
+        update(focused)
     }
+    addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+        override fun onViewAttachedToWindow(view: View) = update(view.hasFocus())
+        override fun onViewDetachedFromWindow(view: View) = update(false)
+    })
+    update(hasFocus())
 }
 
 internal sealed class MusicCard {

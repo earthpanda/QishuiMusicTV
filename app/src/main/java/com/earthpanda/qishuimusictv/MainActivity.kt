@@ -2,6 +2,7 @@ package com.earthpanda.qishuimusictv
 
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.content.res.ColorStateList
 import android.content.res.Resources
 import android.os.Bundle
 import android.os.Handler
@@ -11,7 +12,9 @@ import android.text.InputType
 import android.util.Log
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
@@ -21,6 +24,7 @@ import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
+import androidx.appcompat.widget.AppCompatSeekBar
 import androidx.fragment.app.FragmentActivity
 import androidx.leanback.widget.HorizontalGridView
 import androidx.leanback.widget.VerticalGridView
@@ -49,6 +53,7 @@ private enum class Tab(val title: String, val icon: Int) {
 }
 private data class Screen(val title: String, val subtitle: String, val rows: List<MusicRow>, val retry: (() -> Unit)? = null)
 private data class Lyric(val atMs: Long, val text: String)
+private data class RemoteSeek(val keyCode: Int, val downTime: Long, val originMs: Long, val durationMs: Long, val generation: Int)
 
 class MainActivity : FragmentActivity() {
     override fun getResources(): Resources = ScreenUnits.adapt(super.getResources())
@@ -66,9 +71,10 @@ class MainActivity : FragmentActivity() {
     private lateinit var footerPlay: TextView
     private lateinit var footerPrevious: TextView
     private lateinit var footerNext: TextView
+    private var lastFocusedControl: View? = null
+    private var contentDownTime: Long? = null
     private lateinit var footerElapsed: TextView
     private lateinit var footerDuration: TextView
-    private lateinit var footerLoading: LoadingView
     private val tabs = mutableMapOf<Tab, TextView>()
     private var activeTab = Tab.HOME
     private var generation = 0
@@ -86,6 +92,7 @@ class MainActivity : FragmentActivity() {
     private var savedPosition = 0
     private var rankingPage = false
     private var selectedChart = 0
+    private var chartTabs: HorizontalGridView? = null
     private var currentSong: Track? = null
     private var queue: List<Track> = emptyList()
     private var player: AndroidPlayer? = null
@@ -94,6 +101,7 @@ class MainActivity : FragmentActivity() {
     private var playbackStartJob: Job? = null
     private var prepared = false
     private var playbackLoading = false
+    private var lyricsLoading = false
     private var note = ""
     private var lyrics: List<Lyric> = emptyList()
     private var lyricOffsetMs: Long? = null
@@ -104,7 +112,20 @@ class MainActivity : FragmentActivity() {
     private var seekPreviewMs: Long? = null
     private var seekPendingMs: Long? = null
     private var seekPendingUntil = 0L
-    private val commitSeek = Runnable { commitSeekPreview() }
+    private var remoteSeek: RemoteSeek? = null
+    private var touchSeekCancelled = false
+    private val updateRemoteSeek = object : Runnable {
+        override fun run() {
+            val seek = remoteSeek ?: return
+            if (seek.generation != playbackGeneration || seekBar?.hasFocus() != true) { cancelSeekPreview(); return }
+            val seconds = ((SystemClock.uptimeMillis() - seek.downTime - ViewConfiguration.getLongPressTimeout()).coerceAtLeast(0) / 1000.0)
+            val ramp = seconds.coerceAtMost(4.0)
+            val distance = ramp * (0.02 + 0.16 * (ramp / 4.0) * (ramp / 4.0) / 3.0) + (seconds - ramp) * 0.18
+            val offset = (10_000.0 + seek.durationMs * distance).coerceAtMost(seek.durationMs.toDouble()).toLong()
+            previewSeek(seek.originMs + if (seek.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) offset else -offset)
+            if (seekPreviewMs != 0L && seekPreviewMs != seek.durationMs - 1) main.postDelayed(this, 33)
+        }
+    }
     private val expireSeek = Runnable { seekPendingMs = null; updatePlayer() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -202,20 +223,21 @@ class MainActivity : FragmentActivity() {
             clipChildren = false; clipToPadding = false
             setPadding(pt(16), 0, pt(22), 0); setBackgroundColor(Color.rgb(7, 9, 12))
         }
-        val songInfo = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        footerCover = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP; background = shape(SURFACE); clipToOutline = true }
-        songInfo.addView(footerCover, LinearLayout.LayoutParams(pt(44), pt(44)))
         nowPlaying = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; setPadding(pt(10), 0, pt(6), 0); gravity = Gravity.CENTER_VERTICAL; tvFocus(nav = true)
+            id = View.generateViewId(); orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(pt(2), 0, pt(6), 0); tvFocus(nav = true)
             setOnClickListener { if (currentSong != null) showPlayer() }
         }
+        footerCover = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP; background = shape(SURFACE); clipToOutline = true }
+        nowPlaying.addView(footerCover, LinearLayout.LayoutParams(pt(44), pt(44)))
+        val songText = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_VERTICAL; setPadding(pt(10), 0, 0, 0) }
         footerTitle = label("还没有播放", 13, TEXT, true).apply { maxLines = 1 }
         footerArtist = label("", 11, MUTED).apply { maxLines = 1 }
-        nowPlaying.addView(footerTitle, LinearLayout.LayoutParams(-1, -2))
-        nowPlaying.addView(footerArtist, LinearLayout.LayoutParams(-1, -2).apply { topMargin = pt(3) })
+        songText.addView(footerTitle, LinearLayout.LayoutParams(-1, -2))
+        songText.addView(footerArtist, LinearLayout.LayoutParams(-1, -2).apply { topMargin = pt(3) })
+        nowPlaying.addView(songText, LinearLayout.LayoutParams(0, pt(50), 1f))
         nowPlaying.marqueeOnFocus(footerTitle)
-        songInfo.addView(nowPlaying, LinearLayout.LayoutParams(0, pt(50), 1f))
-        footer.addView(songInfo, LinearLayout.LayoutParams(0, pt(64), 1f))
+        footer.addView(nowPlaying, LinearLayout.LayoutParams(0, pt(64), 1f))
 
         val center = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; clipChildren = false; clipToPadding = false }
         val controls = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; clipChildren = false; clipToPadding = false }
@@ -230,7 +252,7 @@ class MainActivity : FragmentActivity() {
             controls.addView(this, LinearLayout.LayoutParams(pt(40), pt(40)))
         }
         footerPrevious = footerControl("|◀") { step(-1) }.apply { contentDescription = "上一首"; id = View.generateViewId() }
-        footerPrevious.nextFocusLeftId = footerPrevious.id
+        footerPrevious.nextFocusLeftId = nowPlaying.id
         controls.addView(View(this), LinearLayout.LayoutParams(pt(14), pt(1)))
         footerPlay = footerControl("▶") { togglePlayback() }.apply { id = View.generateViewId() }
         tabs[Tab.ARTISTS]?.nextFocusDownId = footerPlay.id
@@ -257,14 +279,12 @@ class MainActivity : FragmentActivity() {
         center.addView(timeline, LinearLayout.LayoutParams(-1, pt(24)))
         footer.addView(center, LinearLayout.LayoutParams(pt(430), pt(64)))
 
-        val right = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        footerLoading = LoadingView(this, 20).apply { visibility = View.GONE }
-        right.addView(footerLoading, LinearLayout.LayoutParams(pt(34), pt(46)))
-        footer.addView(right, LinearLayout.LayoutParams(0, pt(64), 1f))
+        footer.addView(View(this), LinearLayout.LayoutParams(0, pt(64), 1f))
         root.addView(footer, LinearLayout.LayoutParams(-1, pt(74)))
         setContentView(root)
         root.viewTreeObserver.addOnGlobalFocusChangeListener { old, new ->
             if (new != null && isInside(new, footer) && old != null && !isInside(old, footer)) footerFocusOrigin = WeakReference(old)
+            if (new === footerPrevious || new === footerPlay || new === footerNext) lastFocusedControl = new
         }
         updatePlayer()
     }
@@ -279,6 +299,10 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun handleFooterKey(event: KeyEvent): Boolean {
+        if (event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN && event.downTime == contentDownTime) {
+            if (event.action == KeyEvent.ACTION_UP) contentDownTime = null
+            return true
+        }
         if (event.keyCode == KeyEvent.KEYCODE_DPAD_UP) {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
                 if (seekBar?.hasFocus() == true) {
@@ -296,9 +320,10 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun handleStageKey(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_DPAD_UP && focusChartTabsFromFirstRow()) return true
         if (event.action == KeyEvent.ACTION_DOWN && event.keyCode in setOf(KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN) &&
             moveShelfFocus(if (event.keyCode == KeyEvent.KEYCODE_DPAD_UP) -1 else 1)) return true
-        if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN && moveContentEndToPlayer()) return true
+        if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN && moveContentEndToPlayer(event.downTime)) return true
         if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_DPAD_LEFT &&
             !inPlayer && activeTab != Tab.SEARCH && stage.hasFocus()
         ) {
@@ -315,7 +340,22 @@ class MainActivity : FragmentActivity() {
         return false
     }
 
-    private fun moveContentEndToPlayer(): Boolean {
+    private fun focusChartTabsFromFirstRow(): Boolean {
+        if (!rankingPage || inPlayer) return false
+        val grid = currentGrid ?: return false
+        var node: View? = currentFocus
+        var row: View? = null
+        while (node != null && node !== grid) {
+            if (node.parent === grid) row = node
+            node = node.parent as? View
+        }
+        if (row?.let(grid::getChildAdapterPosition) != 0) return false
+        val tabs = chartTabs ?: return false
+        tabs.setSelectedPosition(selectedChart)
+        return tabs.requestFocus()
+    }
+
+    private fun moveContentEndToPlayer(downTime: Long): Boolean {
         val grid = currentGrid ?: return false
         val adapter = grid.adapter as? MusicRowsAdapter ?: return false
         var node: View? = currentFocus
@@ -328,7 +368,8 @@ class MainActivity : FragmentActivity() {
         if (position != adapter.currentList.lastIndex) return false
         if (activeTab == Tab.ARTISTS && !inSubpage && adapter.currentList.size < (screen?.rows?.size ?: 0)) return false
         if (currentSong == null) return true
-        if (seekBar?.isEnabled == true) seekBar?.requestFocus() else footerPlay.requestFocus()
+        contentDownTime = downTime
+        if (lastFocusedControl?.requestFocus() != true) footerPlay.requestFocus()
         return true
     }
 
@@ -363,8 +404,8 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun clearStage() {
-        main.removeCallbacks(commitSeek)
-        seekPreviewMs = null
+        cancelSeekPreview()
+        chartTabs = null; lyricView = null; playerLoading = null; noteView = null
         if (stage.hasFocus()) {
             stage.isFocusableInTouchMode = true
             stage.descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
@@ -500,6 +541,7 @@ class MainActivity : FragmentActivity() {
         }
         tabAdapter.setCharts(repo.charts, selectedChart)
         tabGrid.adapter = tabAdapter
+        chartTabs = tabGrid
         page.addView(tabGrid, LinearLayout.LayoutParams(-1, pt(58)))
         val list = VerticalGridView(this).apply {
             setNumColumns(1); setWindowAlignment(VerticalGridView.WINDOW_ALIGN_LOW_EDGE)
@@ -668,7 +710,8 @@ class MainActivity : FragmentActivity() {
         }
         main.removeCallbacks(expireSeek)
         seekPendingMs = null; seekPreviewMs = null
-        currentSong = song; note = ""; lyrics = emptyList(); lyricOffsetMs = null; prepared = false; playbackLoading = true
+        cancelSeekPreview()
+        currentSong = song; note = ""; lyrics = emptyList(); lyricOffsetMs = null; prepared = false; playbackLoading = true; lyricsLoading = true
         val token = ++playbackGeneration
         playbackStartJob?.cancel(); playbackStartJob = null
         observeJob?.cancel(); observeJob = null
@@ -682,6 +725,7 @@ class MainActivity : FragmentActivity() {
             val result = runCatching { repo.stream(song) }
             main.post {
                 if (destroyed || token != playbackGeneration) return@post
+                lyricsLoading = false
                 result.onFailure { playbackLoading = false; note = it.message ?: "暂时无法播放"; updatePlayer() }
                 result.onSuccess { stream ->
                     lyricOffsetMs = stream.lyricOffsetMs
@@ -775,8 +819,8 @@ class MainActivity : FragmentActivity() {
 
     private fun updatePlayer() {
         noteView?.text = listOfNotNull(currentSong?.artistName?.takeIf { it.isNotBlank() }, note.takeIf { it.isNotBlank() }).joinToString(" · ")
-        playerLoading?.visibility = if (playbackLoading) View.VISIBLE else View.GONE
-        if (::footerLoading.isInitialized) footerLoading.visibility = if (playbackLoading) View.VISIBLE else View.GONE
+        playerLoading?.visibility = if (lyricsLoading) View.VISIBLE else View.GONE
+        lyricView?.visibility = if (lyricsLoading) View.INVISIBLE else View.VISIBLE
         val state = player?.state?.value
         val hasSong = currentSong != null
         if (::footerPlay.isInitialized) {
@@ -801,6 +845,7 @@ class MainActivity : FragmentActivity() {
         seekBar?.let { bar ->
             bar.isEnabled = duration != null && state?.seekable == true && state.phase in
                 setOf(PlaybackPhase.PLAYING, PlaybackPhase.PAUSED, PlaybackPhase.BUFFERING)
+            bar.isFocusable = bar.isEnabled
             if (duration != null) bar.progress = ((pos.coerceIn(0, duration) * bar.max) / duration).toInt()
             else bar.progress = 0
         }
@@ -837,35 +882,66 @@ class MainActivity : FragmentActivity() {
             }
             CommandResult.Accepted -> {
                 seekPendingMs = target
-                seekPendingUntil = SystemClock.elapsedRealtime() + 4000
+                seekPendingUntil = SystemClock.elapsedRealtime() + 15_000
                 main.removeCallbacks(expireSeek)
-                main.postDelayed(expireSeek, 4000)
+                main.postDelayed(expireSeek, 15_000)
             }
         }
         updatePlayer()
     }
 
-    private fun createSeekBar(): SeekBar = SeekBar(this).apply {
+    private fun cancelSeekPreview() {
+        main.removeCallbacks(updateRemoteSeek)
+        remoteSeek = null
+        seekPreviewMs = null
+    }
+
+    private fun createSeekBar(): SeekBar = object : AppCompatSeekBar(this) {
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) { cancelSeekPreview(); touchSeekCancelled = false }
+            if (event.actionMasked == MotionEvent.ACTION_CANCEL) touchSeekCancelled = true
+            return super.onTouchEvent(event)
+        }
+    }.apply {
         max = 1000
         progressDrawable = getDrawable(R.drawable.bg_playback_progress)
-        thumb = getDrawable(R.drawable.bg_playback_thumb)
+        progressTintList = ColorStateList(
+            arrayOf(intArrayOf(android.R.attr.state_focused), intArrayOf()), intArrayOf(ACCENT, Color.WHITE),
+        )
+        thumb = ProgressThumb(context)
         contentDescription = "播放进度，左右键快退或快进十秒"
         setPadding(pt(4), 0, pt(4), 0)
+        setOnFocusChangeListener { _, focused ->
+            if (!focused && remoteSeek != null) { cancelSeekPreview(); updatePlayer() }
+        }
         setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onStartTrackingTouch(seekBar: SeekBar) { main.removeCallbacks(commitSeek) }
+            override fun onStartTrackingTouch(seekBar: SeekBar) { cancelSeekPreview() }
             override fun onProgressChanged(seekBar: SeekBar, progress: Int, fromUser: Boolean) {
                 if (!fromUser) return
                 val duration = player?.state?.value?.durationMs ?: return
                 previewSeek(duration * progress / seekBar.max)
             }
-            override fun onStopTrackingTouch(seekBar: SeekBar) { commitSeekPreview() }
+            override fun onStopTrackingTouch(seekBar: SeekBar) {
+                if (touchSeekCancelled) { cancelSeekPreview(); updatePlayer() } else commitSeekPreview()
+            }
         })
         setOnKeyListener { _, keyCode, event ->
             if (keyCode != KeyEvent.KEYCODE_DPAD_LEFT && keyCode != KeyEvent.KEYCODE_DPAD_RIGHT) return@setOnKeyListener false
-            if (event.action == KeyEvent.ACTION_DOWN) {
-                val base = seekPreviewMs ?: seekPendingMs ?: player?.state?.value?.positionMs ?: 0
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                val state = player?.state?.value
+                val duration = state?.durationMs?.takeIf { it > 0 && state.seekable } ?: return@setOnKeyListener true
+                cancelSeekPreview()
+                val base = seekPendingMs ?: state.positionMs
+                remoteSeek = RemoteSeek(keyCode, event.downTime, base, duration, playbackGeneration)
                 previewSeek(base + if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) 10_000 else -10_000)
-                main.removeCallbacks(commitSeek); main.postDelayed(commitSeek, 400)
+                main.postAtTime(updateRemoteSeek, event.downTime + ViewConfiguration.getLongPressTimeout() + 33)
+            } else if (event.action == KeyEvent.ACTION_UP) {
+                val seek = remoteSeek
+                if (seek != null && seek.keyCode == keyCode && seek.downTime == event.downTime) {
+                    main.removeCallbacks(updateRemoteSeek); remoteSeek = null
+                    if (event.isCanceled || seek.generation != playbackGeneration) { cancelSeekPreview(); updatePlayer() }
+                    else commitSeekPreview()
+                }
             }
             true
         }
@@ -882,6 +958,7 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun showPlayer() {
+        val alreadyShowingPlayer = inPlayer
         ++generation; inPlayer = true; clearStage()
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(pt(45), pt(30), pt(45), pt(30)) }
         val left = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL }
@@ -893,14 +970,17 @@ class MainActivity : FragmentActivity() {
         row.addView(left, LinearLayout.LayoutParams(0, -2, .9f))
         val right = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pt(35), 0, 0, 0) }
         right.addView(label(currentSong?.title.orEmpty(), 21, TEXT, true).apply { maxLines = 1 })
-        playerLoading = LoadingView(this, 24).also { right.addView(it, LinearLayout.LayoutParams(pt(32), pt(32))) }
         noteView = label(note, 14, MUTED).also { right.addView(it, LinearLayout.LayoutParams(-1, -2).apply { topMargin = pt(8); bottomMargin = pt(18) }) }
+        val lyricArea = FrameLayout(this)
         lyricView = LyricsView(this).also {
             it.setLines(lyrics.map { lyric -> lyric.text })
-            right.addView(it, LinearLayout.LayoutParams(-1, pt(474)))
+            lyricArea.addView(it, FrameLayout.LayoutParams(-1, -1))
         }
+        playerLoading = LoadingView(this, 32).also { lyricArea.addView(it, FrameLayout.LayoutParams(-1, -1)) }
+        right.addView(lyricArea, LinearLayout.LayoutParams(-1, pt(474)))
         row.addView(right, LinearLayout.LayoutParams(0, -2, 1.1f)); stage.addView(row)
-        updatePlayer(); footerPlay.requestFocus()
+        updatePlayer()
+        if (!alreadyShowingPlayer) footerPlay.requestFocus()
     }
 
     private fun step(delta: Int) {
@@ -921,5 +1001,10 @@ class MainActivity : FragmentActivity() {
         playbackStartJob?.cancel(); observeJob?.cancel(); closePlayer(); playbackScope.cancel()
         workers.shutdownNow(); main.removeCallbacksAndMessages(null)
         super.onDestroy()
+    }
+
+    override fun onStop() {
+        cancelSeekPreview()
+        super.onStop()
     }
 }

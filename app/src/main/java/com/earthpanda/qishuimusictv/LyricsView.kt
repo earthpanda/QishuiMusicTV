@@ -56,7 +56,7 @@ internal class LyricsView(context: Context) : RecyclerView(context) {
         var items: List<String> = emptyList()
         var active = -1
 
-        override fun getItemCount(): Int = if (items.isEmpty()) 1 else items.size
+        override fun getItemCount(): Int = items.size
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): LineHolder = LineHolder(
             context.label("", 18, MUTED).apply {
                 gravity = Gravity.CENTER_VERTICAL
@@ -65,7 +65,7 @@ internal class LyricsView(context: Context) : RecyclerView(context) {
             },
         )
         override fun onBindViewHolder(holder: LineHolder, position: Int) {
-            holder.text.text = items.getOrNull(position) ?: "暂无歌词"
+            holder.text.text = items[position]
             holder.text.setTextColor(if (position == active) ACCENT else MUTED)
             holder.text.setTypeface(null, if (position == active) Typeface.BOLD else Typeface.NORMAL)
         }
