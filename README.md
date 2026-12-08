@@ -4,7 +4,7 @@ Android TV 工程，使用 Kotlin 和 AndroidX Leanback。当前提供听歌模�
 
 当前版本可读取公开榜单、听歌模式和推荐歌单，并尝试播放汽水公开接口返回的音频；用户登录、会员整曲及 MV 尚未完成。搜索和播放可用性受上游接口、曲目权益及网络影响。歌手入口目前基于热歌榜返回的歌手，点击后读取独立的歌手歌曲接口，不代表完整歌手目录。
 
-播放使用 `com.ai.media:playback-android:0.1.2`，以 `sdk-maven/` 内的 Maven 产物接入。接口取流及 SDK 的实际播放效果需分别验证。场景图标来自 SodaM，来源与上游声明见 [第三方说明](third-party/SodaM/README.md)。
+播放使用 `PlaybackSDK`。应用构建会先通过 SDK 自己的 Gradle Wrapper 增量构建同级 `../PlaybackSDK`，再使用对应构建变体的 AAR，确保带入当前源码；音乐页面创建播放器时显式关闭视频输出。接口返回的试听时长、曲目权益及音频格式取决于上游。场景图标来自 SodaM，来源与上游声明见 [第三方说明](third-party/SodaM/README.md)。
 
 ## 构建
 
@@ -18,3 +18,7 @@ Android TV 工程，使用 Kotlin 和 AndroidX Leanback。当前提供听歌模�
 ```
 
 调试 APK 位于 `app/build/outputs/apk/debug/app-debug.apk`。
+
+## 界面尺寸
+
+界面以 1920×1080 为参考画面，对应 `design-config.properties` 中的 1280×720 设计点。横屏按可用高度等比换算，布局和文字统一使用 pt；系统屏幕密度保持原值。调整基准后需要重新构建，并检查不同宽高比和焦点导航。

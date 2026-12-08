@@ -17,7 +17,7 @@ internal data class Track(
 internal data class Mode(val id: Long, val title: String, val image: String, val iconKey: String)
 internal data class Chart(val id: String, val title: String, val subtitle: String, val cover: String = "")
 internal data class SodaPlaylist(val id: String, val title: String, val count: Int, val cover: String)
-internal data class Stream(val url: String, val preview: Boolean?, val lyrics: String)
+internal data class Stream(val url: String, val preview: Boolean?, val lyrics: String, val lyricOffsetMs: Long?, val durationMs: Long?)
 
 /** Read-only public Soda endpoints. No other platform is used as a fallback. */
 internal class SodaRepository {
@@ -159,8 +159,28 @@ internal class SodaRepository {
         val best = choices.maxByOrNull { it.optJSONObject("video_meta")?.optLong("bitrate") ?: 0 }
             ?: error("这首歌暂时无法播放")
         val seconds = model.optDouble("video_duration", 0.0)
-        val preview = if (seconds > 0 && song.durationMs > 0) seconds * 1000 < song.durationMs - 5000 else null
-        return Stream(best.optString("main_url"), preview, data.optJSONObject("lyric")?.optString("content").orEmpty())
+        val audioDurationMs = (seconds * 1000).toLong().takeIf { it > 0 }
+        val metadata = data.optJSONObject("seo_track")?.optJSONObject("track")
+        val fullDurationMs = song.durationMs.takeIf { it > 0 } ?: metadata?.optLong("duration")?.takeIf { it > 0 }
+        val preview = if (audioDurationMs != null && fullDurationMs != null) audioDurationMs < fullDurationMs - 5000 else null
+        val audition = metadata?.optJSONObject("audition_info")
+        val previewInfo = metadata?.optJSONObject("preview")
+        val offset = when {
+            preview == false -> 0L
+            preview == true -> {
+                val info = when {
+                    audition?.has("start_time_ms") == true && audition.has("duration_ms") ->
+                        audition.optLong("start_time_ms", -1) to audition.optLong("duration_ms", -1)
+                    previewInfo?.has("start") == true && previewInfo.has("duration") ->
+                        previewInfo.optLong("start", -1) to previewInfo.optLong("duration", -1)
+                    else -> null
+                }
+                info?.first?.takeIf { start -> start >= 0 && info.second > 0 &&
+                    kotlin.math.abs(info.second - audioDurationMs!!) <= 2000 && start + info.second <= fullDurationMs!! + 5000 }
+            }
+            else -> null
+        }
+        return Stream(best.optString("main_url"), preview, data.optJSONObject("lyric")?.optString("content").orEmpty(), offset, audioDurationMs)
     }
 
     private fun track(value: JSONObject): Track? {

@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="tv_background">#100F0D</color>
+    <color name="tv_background">#0C0C0C</color>
     <color name="tv_text">#FFFFFF</color>
-    <color name="tv_accent">#E8C792</color>
+    <color name="tv_accent">#9ECFF2</color>
 
     <style name="Theme.QishuiMusicTv" parent="Theme.Leanback">
         <item name="android:windowBackground">@color/tv_background</item>
