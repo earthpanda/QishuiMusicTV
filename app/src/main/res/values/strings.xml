@@ -3,4 +3,7 @@
     <string name="app_name">汽水音乐 TV</string>
     <string name="about_app">关于本应用</string>
     <string name="app_version">版本 %1$s</string>
+    <string name="press_back_up">按返回键回到上一级</string>
+    <string name="details_guide">按左选择歌曲信息，按确定查看详情</string>
+    <string name="details_guide_selected">按确定查看播放详情</string>
 </resources>

@@ -107,9 +107,31 @@ internal class MusicRowsAdapter(
     override fun areContentsTheSame(a: MusicRow, b: MusicRow) = a == b
 }) {
     private class ShelfHolder(v: View, val title: TextView, val grid: HorizontalGridView) : RecyclerView.ViewHolder(v)
+    private var pendingShelfSelection: Pair<String, Int>? = null
     private class SongHolder(v: View, val target: View, val index: TextView, val cover: ImageView, val name: TextView, val artist: TextView) : RecyclerView.ViewHolder(v)
     private class MessageHolder(val label: TextView) : RecyclerView.ViewHolder(label)
     private class LoadingHolder(v: View) : RecyclerView.ViewHolder(v)
+
+    fun prepareShelfSelection(vertical: RecyclerView, position: Int, column: Int) {
+        val row = currentList.getOrNull(position) as? MusicRow.Shelf ?: return
+        pendingShelfSelection = row.key to column
+        val holder = vertical.findViewHolderForAdapterPosition(position) as? ShelfHolder ?: return
+        selectShelfColumn(holder, row, column)
+        pendingShelfSelection = null
+    }
+
+    private fun selectShelfColumn(holder: ShelfHolder, row: MusicRow.Shelf, column: Int) {
+        val grid = holder.grid
+        val cards = grid.adapter as MusicCardsAdapter
+        if (cards.currentList != row.cards) {
+            grid.adapter = MusicCardsAdapter(onCard, row.compact, if (row.singerGrid) 6 else 4, row.singerGrid).apply {
+                submitList(row.cards)
+            }
+        } else {
+            cards.submitList(row.cards)
+        }
+        grid.setSelectedPosition(column.coerceIn(0, row.cards.lastIndex))
+    }
     override fun getItemViewType(position: Int) = when (val item = getItem(position)) {
         is MusicRow.Shelf -> if (item.singerGrid) 5 else if (item.compact) 3 else 0
         is MusicRow.Song -> 1
@@ -174,7 +196,13 @@ internal class MusicRowsAdapter(
                 itemView.layoutParams = (itemView.layoutParams as RecyclerView.LayoutParams).apply {
                     height = title.context.pt((if (row.compact) 63 else if (row.singerGrid) 210 else 236) + row.topSpacingPt) + heading
                 }
-                (grid.adapter as MusicCardsAdapter).submitList(row.cards)
+                val pending = pendingShelfSelection?.takeIf { it.first == row.key && row.cards.isNotEmpty() }
+                if (pending != null) {
+                    selectShelfColumn(this, row, pending.second)
+                    pendingShelfSelection = null
+                } else {
+                    (grid.adapter as MusicCardsAdapter).submitList(row.cards)
+                }
             }
             is MusicRow.Song -> (holder as SongHolder).apply {
                 index.text = row.number.toString().padStart(2, '0'); name.text = row.track.title
@@ -243,7 +271,10 @@ internal class MusicCardsAdapter(private val click: (MusicCard) -> Unit, private
 }
 
 /** Horizontal tabs keep the focused item visible as more charts are added. */
-internal class ChartTabsAdapter(private val onSelect: (Int) -> Unit) : RecyclerView.Adapter<ChartTabsAdapter.Holder>() {
+internal class ChartTabsAdapter(
+    private val onSelect: (Int) -> Unit,
+    private val onFocus: (View, Int, Boolean) -> Unit,
+) : RecyclerView.Adapter<ChartTabsAdapter.Holder>() {
     private var charts: List<Chart> = emptyList()
     private var selected = 0
     class Holder(val tab: TextView) : RecyclerView.ViewHolder(tab)
@@ -277,7 +308,14 @@ internal class ChartTabsAdapter(private val onSelect: (Int) -> Unit) : RecyclerV
     override fun onBindViewHolder(holder: Holder, position: Int) {
         holder.tab.text = charts[position].title
         holder.tab.tvFocus(nav = true) { holder.bindingAdapterPosition == selected }
-        holder.tab.setTextColor(if (position == selected) ACCENT else MUTED)
+        val focusStyle = holder.tab.onFocusChangeListener
+        holder.tab.setOnFocusChangeListener { view, focused ->
+            focusStyle?.onFocusChange(view, focused)
+            val index = holder.bindingAdapterPosition
+            holder.tab.setTextColor(if (focused || index == selected) ACCENT else MUTED)
+            if (index != RecyclerView.NO_POSITION) onFocus(view, index, focused)
+        }
+        holder.tab.setTextColor(if (holder.tab.hasFocus() || position == selected) ACCENT else MUTED)
         holder.tab.setOnClickListener {
             val index = holder.bindingAdapterPosition
             if (index != RecyclerView.NO_POSITION) onSelect(index)
