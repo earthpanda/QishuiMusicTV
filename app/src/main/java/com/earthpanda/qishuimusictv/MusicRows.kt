@@ -81,12 +81,17 @@ internal sealed class MusicCard {
     }
     data class Playlist(val playlist: SodaPlaylist) : MusicCard() {
         override val key = "playlist:${playlist.id}"; override val title = playlist.title
-        override val subtitle = if (playlist.count > 0) "${playlist.count} 首" else "汽水歌单"
+        override val subtitle = listOfNotNull(playlist.count.takeIf { it > 0 }?.let { "$it 首" }, playlist.creator.takeIf(String::isNotBlank)).joinToString(" · ").ifBlank { "汽水歌单" }
         override val image = playlist.cover
     }
     data class Singer(val artist: Artist) : MusicCard() {
         override val key = "artist:${artist.id}"; override val title = artist.name
-        override val subtitle = "查看歌曲"; override val image = artist.image
+        override val subtitle = if (artist.count > 0) "${artist.count} 首歌曲" else "查看歌曲"; override val image = artist.image
+    }
+    data class Album(val album: SodaAlbum) : MusicCard() {
+        override val key = "album:${album.id}"; override val title = album.title
+        override val subtitle = listOfNotNull(album.artist.takeIf(String::isNotBlank), album.count.takeIf { it > 0 }?.let { "$it 首" }).joinToString(" · ").ifBlank { "专辑" }
+        override val image = album.cover
     }
 }
 
@@ -94,6 +99,7 @@ internal sealed class MusicRow {
     abstract val key: String
     data class Shelf(override val key: String, val title: String, val cards: List<MusicCard>, val compact: Boolean = false, val topSpacingPt: Int = 0, val singerGrid: Boolean = false) : MusicRow()
     data class Song(override val key: String, val track: Track, val number: Int) : MusicRow()
+    data class SearchCard(override val key: String, val card: MusicCard) : MusicRow()
     data class Message(override val key: String, val message: String, val retry: Boolean = false) : MusicRow()
     data class Loading(override val key: String = "loading") : MusicRow()
 }
@@ -109,6 +115,7 @@ internal class MusicRowsAdapter(
     private class ShelfHolder(v: View, val title: TextView, val grid: HorizontalGridView) : RecyclerView.ViewHolder(v)
     private var pendingShelfSelection: Pair<String, Int>? = null
     private class SongHolder(v: View, val target: View, val index: TextView, val cover: ImageView, val name: TextView, val artist: TextView) : RecyclerView.ViewHolder(v)
+    private class SearchCardHolder(v: View, val target: View, val cover: ImageView, val name: TextView, val subtitle: TextView) : RecyclerView.ViewHolder(v)
     private class MessageHolder(val label: TextView) : RecyclerView.ViewHolder(label)
     private class LoadingHolder(v: View) : RecyclerView.ViewHolder(v)
 
@@ -135,6 +142,7 @@ internal class MusicRowsAdapter(
     override fun getItemViewType(position: Int) = when (val item = getItem(position)) {
         is MusicRow.Shelf -> if (item.singerGrid) 5 else if (item.compact) 3 else 0
         is MusicRow.Song -> 1
+        is MusicRow.SearchCard -> 6
         is MusicRow.Message -> 2
         is MusicRow.Loading -> 4
     }
@@ -156,7 +164,7 @@ internal class MusicRowsAdapter(
             box.layoutParams = RecyclerView.LayoutParams(-1, c.pt(if (compact) 51 else 258))
             return ShelfHolder(box, title, grid)
         }
-        if (type == 1) {
+        if (type == 1 || type == 6) {
             val line = LinearLayout(c).apply {
                 orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
                 setPadding(c.pt(12), c.pt(5), c.pt(14), c.pt(5)); tvFocus(scale = 1.01f)
@@ -174,10 +182,11 @@ internal class MusicRowsAdapter(
             line.marqueeOnFocus(name)
             val artist = c.label("", 13, MUTED).apply { maxLines = 1 }
             info.addView(name); info.addView(artist, LinearLayout.LayoutParams(-1, -2).apply { topMargin = c.pt(4) })
-            line.addView(index, LinearLayout.LayoutParams(c.pt(35), -1))
+            if (type == 1) line.addView(index, LinearLayout.LayoutParams(c.pt(35), -1))
             line.addView(cover, LinearLayout.LayoutParams(c.pt(48), c.pt(48)))
             line.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
-            return SongHolder(wrapper, line, index, cover, name, artist)
+            return if (type == 1) SongHolder(wrapper, line, index, cover, name, artist)
+                else SearchCardHolder(wrapper, line, cover, name, artist)
         }
         if (type == 4) return LoadingHolder(LoadingView(c).apply {
             layoutParams = RecyclerView.LayoutParams(-1, (parent.height - parent.paddingTop - parent.paddingBottom).coerceAtLeast(c.pt(160)))
@@ -211,6 +220,15 @@ internal class MusicRowsAdapter(
                 if (row.track.cover.isNotBlank()) Glide.with(cover).load(row.track.cover).centerCrop().into(cover)
                 target.setOnClickListener { onTrack(row.track) }
             }
+            is MusicRow.SearchCard -> (holder as SearchCardHolder).apply {
+                name.text = row.card.title; subtitle.text = row.card.subtitle
+                cover.background = if (row.card is MusicCard.Singer) GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL; setColor(Color.DKGRAY)
+                } else cover.context.shape(Color.DKGRAY)
+                Glide.with(cover).clear(cover); cover.setImageDrawable(null)
+                if (row.card.image.isNotBlank()) Glide.with(cover).load(row.card.image).centerCrop().into(cover)
+                target.setOnClickListener { onCard(row.card) }
+            }
             is MusicRow.Message -> (holder as MessageHolder).apply {
                 label.text = if (row.retry) "${row.message}   ·   点击重试" else row.message
                 label.isFocusable = row.retry; label.setOnClickListener(if (row.retry) View.OnClickListener { onRetry() } else null)
@@ -220,6 +238,7 @@ internal class MusicRowsAdapter(
     }
     override fun onViewRecycled(holder: RecyclerView.ViewHolder) {
         if (holder is SongHolder) Glide.with(holder.cover).clear(holder.cover)
+        if (holder is SearchCardHolder) Glide.with(holder.cover).clear(holder.cover)
         super.onViewRecycled(holder)
     }
 }
@@ -274,6 +293,8 @@ internal class MusicCardsAdapter(private val click: (MusicCard) -> Unit, private
 internal class ChartTabsAdapter(
     private val onSelect: (Int) -> Unit,
     private val onFocus: (View, Int, Boolean) -> Unit,
+    private val focusUpId: Int = View.NO_ID,
+    private val focusDownId: Int = View.NO_ID,
 ) : RecyclerView.Adapter<ChartTabsAdapter.Holder>() {
     private var charts: List<Chart> = emptyList()
     private var selected = 0
@@ -307,6 +328,8 @@ internal class ChartTabsAdapter(
 
     override fun onBindViewHolder(holder: Holder, position: Int) {
         holder.tab.text = charts[position].title
+        holder.tab.nextFocusUpId = focusUpId
+        holder.tab.nextFocusDownId = focusDownId
         holder.tab.tvFocus(nav = true) { holder.bindingAdapterPosition == selected }
         val focusStyle = holder.tab.onFocusChangeListener
         holder.tab.setOnFocusChangeListener { view, focused ->

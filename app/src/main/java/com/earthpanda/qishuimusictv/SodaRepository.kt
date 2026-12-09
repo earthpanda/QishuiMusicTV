@@ -7,7 +7,7 @@ import java.net.URL
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 
-internal data class Artist(val id: String, val name: String, val image: String)
+internal data class Artist(val id: String, val name: String, val image: String, val count: Int = 0)
 internal data class Track(
     val id: String, val title: String, val artists: List<Artist>, val cover: String,
     val durationMs: Long, val vip: Boolean,
@@ -16,7 +16,18 @@ internal data class Track(
 }
 internal data class Mode(val id: Long, val title: String, val image: String, val iconKey: String)
 internal data class Chart(val id: String, val title: String, val subtitle: String, val cover: String = "")
-internal data class SodaPlaylist(val id: String, val title: String, val count: Int, val cover: String)
+internal data class SodaPlaylist(val id: String, val title: String, val count: Int, val cover: String, val creator: String = "")
+internal data class SodaAlbum(val id: String, val title: String, val count: Int, val cover: String, val artist: String)
+internal sealed class SodaSearchHit {
+    data class Song(val value: Track) : SodaSearchHit()
+    data class Singer(val value: Artist) : SodaSearchHit()
+    data class Playlist(val value: SodaPlaylist) : SodaSearchHit()
+    data class Album(val value: SodaAlbum) : SodaSearchHit()
+}
+internal data class SodaSearchResults(
+    val top: List<SodaSearchHit>,
+    val tracks: List<Track>, val artists: List<Artist>, val playlists: List<SodaPlaylist>, val albums: List<SodaAlbum>,
+)
 internal data class Stream(val url: String, val preview: Boolean?, val lyrics: String, val lyricOffsetMs: Long?, val durationMs: Long?)
 
 /** Read-only public Soda endpoints. No other platform is used as a fallback. */
@@ -125,17 +136,56 @@ internal class SodaRepository {
             .also { if (it.isEmpty()) error("暂时没有获取到歌手歌曲") }
     }
 
-    fun search(keyword: String): List<Track> {
-        val response = request("$base/search/track?$params&q=${encode(keyword)}&cursor=0&count=20", cacheable = false)
+    fun search(keyword: String): SodaSearchResults {
+        val response = request("$base/search/all?$params&q=${encode(keyword)}&cursor=0&count=20", cacheable = false)
         val groups = response.optJSONArray("result_groups") ?: error("搜索暂时不可用，请稍后重试")
         val tracks = mutableListOf<Track>()
+        val artists = mutableListOf<Artist>()
+        val playlists = mutableListOf<SodaPlaylist>()
+        val albums = mutableListOf<SodaAlbum>()
+        val top = mutableListOf<SodaSearchHit>()
         for (i in 0 until groups.length()) {
-            val data = groups.optJSONObject(i)?.optJSONArray("data") ?: continue
+            val group = groups.optJSONObject(i) ?: continue
+            val data = group.optJSONArray("data") ?: continue
+            val isTop = group.optString("id") == "top_results"
             for (j in 0 until data.length()) {
-                data.optJSONObject(j)?.optJSONObject("entity")?.optJSONObject("track")?.let(::track)?.let(tracks::add)
+                val entity = data.optJSONObject(j)?.optJSONObject("entity") ?: continue
+                entity.optJSONObject("track")?.let(::track)?.let { item ->
+                    tracks += item; if (isTop) top += SodaSearchHit.Song(item)
+                }
+                entity.optJSONObject("artist")?.let { item ->
+                    val id = item.optString("id"); val name = item.optString("name")
+                    if (id.isNotBlank() && name.isNotBlank()) Artist(id, name, image(item.optJSONObject("url_avatar")), item.optInt("count_tracks")).let {
+                        artists += it; if (isTop) top += SodaSearchHit.Singer(it)
+                    }
+                }
+                entity.optJSONObject("playlist")?.let { item ->
+                    val id = item.optString("id"); val title = item.optString("public_title").ifBlank { item.optString("title") }
+                    val owner = item.optJSONObject("owner")
+                    val creator = owner?.optString("public_name").orEmpty().ifBlank { owner?.optString("nickname").orEmpty() }
+                    if (id.isNotBlank() && title.isNotBlank()) SodaPlaylist(id, title, item.optInt("count_tracks"), image(item.optJSONObject("url_cover")), creator).let {
+                        playlists += it; if (isTop) top += SodaSearchHit.Playlist(it)
+                    }
+                }
+                entity.optJSONObject("album")?.let { item ->
+                    val id = item.optString("id"); val title = item.optString("name")
+                    val people = item.optJSONArray("artists") ?: JSONArray()
+                    val names = (0 until people.length()).mapNotNull { people.optJSONObject(it)?.optString("name")?.takeIf(String::isNotBlank) }
+                    if (id.isNotBlank() && title.isNotBlank()) SodaAlbum(id, title, item.optInt("count_tracks"), image(item.optJSONObject("url_cover")), names.joinToString(" / ")).let {
+                        albums += it; if (isTop) top += SodaSearchHit.Album(it)
+                    }
+                }
             }
         }
-        return tracks.distinctBy { it.id }
+        return SodaSearchResults(top.distinct(), tracks.distinctBy { it.id }, artists.distinctBy { it.id },
+            playlists.distinctBy { it.id }, albums.distinctBy { it.id })
+    }
+
+    fun albumTracks(id: String): List<Track> {
+        val response = request("$base/pc/albums/${encode(id)}?$params")
+        val items = response.optJSONArray("tracks") ?: error("专辑暂时不可用，请稍后重试")
+        return (0 until items.length()).mapNotNull { items.optJSONObject(it)?.let(::track) }
+            .distinctBy { it.id }.also { if (it.isEmpty()) error("专辑暂时没有获取到歌曲") }
     }
 
     fun stream(song: Track): Stream {

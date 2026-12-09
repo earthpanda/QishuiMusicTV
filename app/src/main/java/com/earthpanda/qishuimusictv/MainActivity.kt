@@ -51,6 +51,7 @@ private enum class Tab(val title: String, val icon: Int) {
     SEARCH("搜索", R.drawable.ic_nav_search), HOME("推荐", R.drawable.ic_nav_home), MOODS("心情与类型", R.drawable.ic_nav_moods),
     CHARTS("排行榜", R.drawable.ic_nav_charts), NEW("新歌", R.drawable.ic_nav_music), ARTISTS("歌手", R.drawable.ic_nav_artist)
 }
+private enum class SearchKind(val title: String) { ALL("综合"), TRACK("歌曲"), ARTIST("歌手"), ALBUM("专辑"), PLAYLIST("歌单") }
 private data class Screen(val title: String, val subtitle: String, val rows: List<MusicRow>, val retry: (() -> Unit)? = null)
 private data class Lyric(val atMs: Long, val text: String)
 private data class RemoteSeek(val keyCode: Int, val downTime: Long, val originMs: Long, val durationMs: Long, val generation: Int)
@@ -62,6 +63,7 @@ class MainActivity : FragmentActivity() {
     private val main = Handler(Looper.getMainLooper())
     private var pendingTabLoad: Runnable? = null
     private var pendingChartLoad: Runnable? = null
+    private var pendingSearchTab: Runnable? = null
     private lateinit var stage: FrameLayout
     private lateinit var contentHost: FrameLayout
     private lateinit var playerDetails: PlayerDetailsView
@@ -99,10 +101,13 @@ class MainActivity : FragmentActivity() {
     private val chartRows = mutableMapOf<String, List<MusicRow>>()
     private var searchKeyword = ""
     private var searchRows: List<MusicRow> = emptyList()
+    private var searchResults: SodaSearchResults? = null
+    private var searchKind = SearchKind.ALL
     private var currentGrid: VerticalGridView? = null
     private var rankingPage = false
     private var selectedChart = 0
     private var chartTabs: HorizontalGridView? = null
+    private var searchTabs: HorizontalGridView? = null
     private var currentSong: Track? = null
     private var queue: List<Track> = emptyList()
     private var player: AndroidPlayer? = null
@@ -436,6 +441,7 @@ class MainActivity : FragmentActivity() {
 
     private fun handleStageKey(event: KeyEvent): Boolean {
         if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_DPAD_UP && focusChartTabsFromFirstRow()) return true
+        if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_DPAD_UP && focusSearchTabsFromFirstRow()) return true
         if (event.action == KeyEvent.ACTION_DOWN && event.keyCode in setOf(KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN) &&
             moveShelfFocus(if (event.keyCode == KeyEvent.KEYCODE_DPAD_UP) -1 else 1)) return true
         if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN && moveContentEndToPlayer(event.downTime)) return true
@@ -496,6 +502,25 @@ class MainActivity : FragmentActivity() {
         return tabs.requestFocus()
     }
 
+    private fun focusSearchTabsFromFirstRow(): Boolean {
+        if (activeTab != Tab.SEARCH || inPlayer || inSubpage) return false
+        val grid = currentGrid ?: return false
+        val adapter = grid.adapter as? MusicRowsAdapter ?: return false
+        var node: View? = currentFocus
+        var row: View? = null
+        while (node != null && node !== grid) {
+            if (node.parent === grid) row = node
+            node = node.parent as? View
+        }
+        val position = row?.let(grid::getChildAdapterPosition) ?: return false
+        if (position !in adapter.currentList.indices || adapter.currentList.take(position).any {
+                it is MusicRow.Song || it is MusicRow.SearchCard || it is MusicRow.Shelf || (it is MusicRow.Message && it.retry)
+            }) return false
+        val tabs = searchTabs ?: return false
+        tabs.setSelectedPosition(searchKind.ordinal)
+        return tabs.requestFocus()
+    }
+
     private fun moveContentEndToPlayer(downTime: Long): Boolean {
         val grid = currentGrid ?: return false
         val adapter = grid.adapter as? MusicRowsAdapter ?: return false
@@ -540,7 +565,10 @@ class MainActivity : FragmentActivity() {
     private fun clearStage() {
         cancelSeekPreview()
         cancelPendingChart()
+        pendingSearchTab?.let(main::removeCallbacks)
+        pendingSearchTab = null
         chartTabs = null
+        searchTabs = null
         currentGrid = null
         if (contentHost.hasFocus()) focusStage()
         contentHost.removeAllViews()
@@ -568,7 +596,7 @@ class MainActivity : FragmentActivity() {
             Tab.CHARTS -> showRanking()
             Tab.NEW -> chart(repo.charts[1], false)
             Tab.ARTISTS -> artists()
-            Tab.SEARCH -> searchPage()
+            Tab.SEARCH -> searchPage(focusContent)
         }
     }
 
@@ -661,6 +689,13 @@ class MainActivity : FragmentActivity() {
         enterSubpage()
         load(playlist.title, "汽水歌单") {
             repo.playlist(playlist).mapIndexed { i, song -> MusicRow.Song("playlist:${song.id}", song, i + 1) }
+        }
+    }
+
+    private fun album(album: SodaAlbum) {
+        enterSubpage()
+        load(album.title, "汽水专辑") {
+            repo.albumTracks(album.id).mapIndexed { i, song -> MusicRow.Song("album:${album.id}:${song.id}", song, i + 1) }
         }
     }
 
@@ -808,16 +843,16 @@ class MainActivity : FragmentActivity() {
         is MusicCard.Ranking -> chart(card.chart)
         is MusicCard.Playlist -> playlist(card.playlist)
         is MusicCard.Singer -> artist(card.artist)
+        is MusicCard.Album -> album(card.album)
     }
 
-    private fun searchPage() {
+    private fun searchPage(focusResults: Boolean = false) {
         ++generation; inPlayer = false; screen = null; clearStage()
         val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pt(40), pt(29), pt(34), pt(20)) }
-        page.addView(label("搜索", 30, bold = true), LinearLayout.LayoutParams(-1, pt(50)))
-        page.addView(label("搜索汽水音乐的歌曲与歌手", 14, MUTED), LinearLayout.LayoutParams(-1, pt(38)))
         val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         val input = EditText(this).apply {
-            hint = "输入歌曲或歌手"; setSingleLine(true); setTextColor(TEXT); setHintTextColor(MUTED)
+            id = View.generateViewId()
+            hint = "搜索歌曲、歌手、专辑或歌单"; setSingleLine(true); setTextColor(TEXT); setHintTextColor(MUTED)
             setTextPtSize(18f); setPadding(pt(16), 0, pt(16), 0); background = shape(SURFACE)
             inputType = InputType.TYPE_CLASS_TEXT; imeOptions = EditorInfo.IME_ACTION_SEARCH
             setText(searchKeyword)
@@ -826,36 +861,103 @@ class MainActivity : FragmentActivity() {
         val button = label("搜索", 16, bold = true).apply { gravity = Gravity.CENTER; tvFocus() }
         bar.addView(button, LinearLayout.LayoutParams(pt(100), pt(52)).apply { leftMargin = pt(12) })
         page.addView(bar, LinearLayout.LayoutParams(-1, pt(56)))
-        val grid = VerticalGridView(this).apply { setNumColumns(1); itemAnimator = null; setItemViewCacheSize(6) }
-        val adapter = MusicRowsAdapter(::cardClick, { play(it) }, {})
-        grid.adapter = adapter; currentGrid = grid
-        page.addView(grid, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = pt(20) }); contentHost.addView(page)
-        if (searchRows.isNotEmpty()) {
-            screen = Screen("搜索结果", searchKeyword, searchRows)
-            adapter.submitList(searchRows) { grid.setSelectedPosition((tabPositions[Tab.SEARCH] ?: 0).coerceIn(0, searchRows.lastIndex)) }
+        val title = label(if (searchKeyword.isBlank()) "搜索" else "搜索  $searchKeyword", 26, bold = true)
+        page.addView(title, LinearLayout.LayoutParams(-1, pt(56)).apply { topMargin = pt(18) })
+        val tabGrid = HorizontalGridView(this).apply {
+            id = View.generateViewId(); setNumRows(1); setHorizontalSpacing(pt(10)); itemAnimator = null
+            clipChildren = false; clipToPadding = false
         }
-        fun submit() {
-            val keyword = input.text.toString().trim(); if (keyword.isEmpty()) return
-            searchKeyword = keyword; searchRows = emptyList()
+        page.addView(tabGrid, LinearLayout.LayoutParams(-1, pt(58)))
+        val grid = VerticalGridView(this).apply {
+            id = View.generateViewId(); setNumColumns(1); itemAnimator = null; setItemViewCacheSize(6)
+            setWindowAlignment(VerticalGridView.WINDOW_ALIGN_LOW_EDGE)
+            setPadding(pt(12), pt(8), pt(12), pt(8)); clipToPadding = true
+        }
+        lateinit var submitSearch: () -> Unit
+        val adapter = MusicRowsAdapter(::cardClick, { play(it) }, { submitSearch() })
+        grid.adapter = adapter; currentGrid = grid
+        page.addView(grid, LinearLayout.LayoutParams(-1, 0, 1f)); contentHost.addView(page)
+        button.nextFocusDownId = tabGrid.id
+        input.nextFocusDownId = tabGrid.id
+        grid.nextFocusUpId = tabGrid.id
+        lateinit var tabAdapter: ChartTabsAdapter
+        fun displayResults(restore: Boolean = false) {
+            val result = searchResults ?: return
+            val rows = buildList {
+                fun section(title: String, values: List<MusicRow>) {
+                    if (values.isNotEmpty()) { add(MusicRow.Message("heading:$title", title)); addAll(values) }
+                }
+                if (searchKind == SearchKind.ALL) section("你可能想搜", result.top.mapIndexed { i, hit ->
+                    when (hit) {
+                        is SodaSearchHit.Song -> MusicRow.Song("search:top:track:${hit.value.id}", hit.value, i + 1)
+                        is SodaSearchHit.Singer -> MusicRow.SearchCard("search:top:artist:${hit.value.id}", MusicCard.Singer(hit.value))
+                        is SodaSearchHit.Album -> MusicRow.SearchCard("search:top:album:${hit.value.id}", MusicCard.Album(hit.value))
+                        is SodaSearchHit.Playlist -> MusicRow.SearchCard("search:top:playlist:${hit.value.id}", MusicCard.Playlist(hit.value))
+                    }
+                })
+                if (searchKind == SearchKind.ALL || searchKind == SearchKind.ARTIST) section("歌手", result.artists.map { MusicRow.SearchCard("search:artist:${it.id}", MusicCard.Singer(it)) })
+                if (searchKind == SearchKind.ALL || searchKind == SearchKind.TRACK) {
+                    val topIds = if (searchKind == SearchKind.ALL) result.top.filterIsInstance<SodaSearchHit.Song>().map { it.value.id }.toSet() else emptySet()
+                    section("歌曲", result.tracks.filterNot { it.id in topIds }.mapIndexed { i, track -> MusicRow.Song("search:track:${track.id}", track, i + 1) })
+                }
+                if (searchKind == SearchKind.ALL || searchKind == SearchKind.ALBUM) section("专辑", result.albums.map { MusicRow.SearchCard("search:album:${it.id}", MusicCard.Album(it)) })
+                if (searchKind == SearchKind.ALL || searchKind == SearchKind.PLAYLIST) section("歌单", result.playlists.map { MusicRow.SearchCard("search:playlist:${it.id}", MusicCard.Playlist(it)) })
+            }.ifEmpty { listOf(MusicRow.Message("empty", "没有找到相关内容")) }
+            searchRows = rows
+            screen = Screen("搜索结果", searchKeyword, rows)
+            adapter.submitList(rows) {
+                if (restore && rows.any { it is MusicRow.Song || it is MusicRow.SearchCard }) {
+                    grid.setSelectedPosition((tabPositions[Tab.SEARCH] ?: 0).coerceIn(0, rows.lastIndex))
+                    grid.requestFocus()
+                } else {
+                    grid.setSelectedPosition(0)
+                    grid.scrollToPosition(0)
+                }
+            }
+        }
+        fun selectKind(index: Int) {
+            val kind = SearchKind.entries.getOrNull(index) ?: return
+            if (kind == searchKind) return
+            searchKind = kind; tabAdapter.select(index); displayResults()
+        }
+        tabAdapter = ChartTabsAdapter(
+            onSelect = { index -> pendingSearchTab?.let(main::removeCallbacks); pendingSearchTab = null; selectKind(index) },
+            onFocus = { view, index, focused ->
+                pendingSearchTab?.let(main::removeCallbacks); pendingSearchTab = null
+                if (focused && index != searchKind.ordinal) {
+                    val task = Runnable { if (!destroyed && activeTab == Tab.SEARCH && !inSubpage && currentGrid === grid && view.hasFocus()) selectKind(index) }
+                    pendingSearchTab = task; main.postDelayed(task, 200)
+                }
+            },
+            focusUpId = input.id,
+            focusDownId = grid.id,
+        )
+        tabAdapter.setCharts(SearchKind.entries.map { Chart(it.name, it.title, "") }, searchKind.ordinal)
+        tabGrid.adapter = tabAdapter
+        searchTabs = tabGrid
+        tabGrid.setSelectedPosition(searchKind.ordinal)
+        if (searchResults != null) displayResults(restore = focusResults)
+        else if (focusResults) input.requestFocus()
+        submitSearch = submit@{
+            val keyword = input.text.toString().trim(); if (keyword.isEmpty()) return@submit
+            searchKeyword = keyword; searchRows = emptyList(); searchResults = null
+            searchKind = SearchKind.ALL; tabAdapter.select(searchKind.ordinal); tabGrid.setSelectedPosition(searchKind.ordinal)
+            title.text = "搜索  $keyword"
+            (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager).hideSoftInputFromWindow(input.windowToken, 0)
+            button.requestFocus()
             val token = ++generation
             adapter.submitList(listOf(MusicRow.Loading()))
             workers.execute {
                 val result = runCatching { repo.search(keyword) }
                 main.post {
-                    if (destroyed || token != generation || activeTab != Tab.SEARCH) return@post
-                    val rows = result.fold(
-                        { tracks -> tracks.mapIndexed { i, song -> MusicRow.Song("search:${song.id}", song, i + 1) }
-                            .ifEmpty { listOf(MusicRow.Message("empty", "没有找到相关歌曲")) } },
-                        { listOf(MusicRow.Message("error", it.message ?: "搜索暂时不可用，请稍后重试")) },
-                    )
-                    screen = Screen("搜索结果", keyword, rows)
-                    if (result.isSuccess && rows.any { it is MusicRow.Song }) searchRows = rows
-                    adapter.submitList(rows)
+                    if (destroyed || token != generation || activeTab != Tab.SEARCH || currentGrid !== grid) return@post
+                    result.onSuccess { searchResults = it; displayResults() }
+                        .onFailure { adapter.submitList(listOf(MusicRow.Message("error", it.message ?: "搜索暂时不可用，请稍后重试", true))) }
                 }
             }
         }
-        button.setOnClickListener { submit() }
-        input.setOnEditorActionListener { _, action, _ -> if (action == EditorInfo.IME_ACTION_SEARCH) { submit(); true } else false }
+        button.setOnClickListener { submitSearch() }
+        input.setOnEditorActionListener { _, action, _ -> if (action == EditorInfo.IME_ACTION_SEARCH) { submitSearch(); true } else false }
     }
 
     private fun play(song: Track, fromQueue: Boolean = false) {
