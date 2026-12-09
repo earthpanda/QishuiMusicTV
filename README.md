@@ -1,6 +1,6 @@
 # 汽水音乐 TV
 
-Android TV 工程，沿用 HongGuoTV 的 Kotlin、XML、ViewBinding 和 AndroidX Leanback。支持从电视桌面横屏启动，可用遥控器聚焦并打开版本信息。此版本为工程起点，曲库、账号和播放功能待接入。
+Android TV 工程，使用 Kotlin、XML、ViewBinding 和 AndroidX Leanback。支持从电视桌面横屏启动，可用遥控器聚焦并打开版本信息。此版本为工程起点，曲库、账号和播放功能待接入。
 
 ## 构建
 
