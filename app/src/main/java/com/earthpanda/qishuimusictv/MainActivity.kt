@@ -3,6 +3,7 @@ package com.earthpanda.qishuimusictv
 import android.graphics.Color
 import android.graphics.Bitmap
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
 import android.content.res.ColorStateList
 import android.content.res.Resources
 import android.os.Bundle
@@ -57,6 +58,7 @@ private enum class Tab(val title: String, val icon: Int) {
     FAVORITES("我喜欢", R.drawable.ic_nav_favorite), SETTINGS("设置", R.drawable.ic_nav_settings)
 }
 private const val UPDATE_REPOSITORY = "earthpanda/QishuiMusicTV"
+private const val SIDEBAR_TAB_DELAY_MS = 200L
 private enum class SearchKind(val title: String) { ALL("综合"), TRACK("歌曲"), ARTIST("歌手"), ALBUM("专辑"), PLAYLIST("歌单") }
 private data class Screen(val title: String, val subtitle: String, val rows: List<MusicRow>, val retry: (() -> Unit)? = null)
 private data class Lyric(val atMs: Long, val text: String)
@@ -119,12 +121,14 @@ class MainActivity : FragmentActivity() {
     private var lastFocusedControl: View? = null
     private var contentDownTime: Long? = null
     private var footerRightDownTime: Long? = null
-    private var searchRightDownTime: Long? = null
+    private var sidebarVerticalDownTime: Long? = null
+    private var sidebarRightDownTime: Long? = null
     private lateinit var footerElapsed: TextView
     private lateinit var footerDuration: TextView
     private val tabs = mutableMapOf<Tab, TextView>()
     private val updateButtonId = View.generateViewId()
     private val searchInputId = View.generateViewId()
+    private val favoritesActionId = View.generateViewId()
     private var activeTab = Tab.HOME
     private var generation = 0
     private var playbackGeneration = 0
@@ -220,6 +224,10 @@ class MainActivity : FragmentActivity() {
         }
         body.addView(sidebar, LinearLayout.LayoutParams(pt(182), -1))
         sidebar.addView(label("♫  汽水音乐", 19, bold = true), LinearLayout.LayoutParams(-1, pt(48)))
+        val focusedState = intArrayOf(android.R.attr.state_focused)
+        val activeState = intArrayOf(android.R.attr.state_activated)
+        val defaultState = intArrayOf()
+        val tabColors = ColorStateList(arrayOf(focusedState, activeState, defaultState), intArrayOf(ACCENT, ACCENT, MUTED))
         Tab.entries.forEach { tab ->
             if (tab == Tab.SETTINGS) sidebar.addView(View(this), LinearLayout.LayoutParams(1, 0, 1f))
             if (tab == Tab.FAVORITES) {
@@ -228,12 +236,21 @@ class MainActivity : FragmentActivity() {
                 }, LinearLayout.LayoutParams(-1, pt(34)))
             }
             val item = label(tab.title, 16).apply {
+                id = View.generateViewId()
+                isFocusable = true
                 gravity = Gravity.CENTER_VERTICAL; setPadding(pt(14), 0, pt(10), 0); contentDescription = tab.title
                 val icon = getDrawable(tab.icon)!!.mutate().apply {
-                    setBounds(0, 0, pt(18), pt(18)); setTint(if (tab == activeTab) ACCENT else MUTED)
+                    setBounds(0, 0, pt(18), pt(18))
                 }
                 setCompoundDrawables(icon, null, null, null); compoundDrawablePadding = pt(10)
-                tvFocus(nav = true) { activeTab == tab }; setOnClickListener {
+                compoundDrawableTintList = tabColors
+                setTextColor(tabColors)
+                background = StateListDrawable().apply {
+                    addState(focusedState, shape(Color.rgb(52, 66, 77), ACCENT))
+                    addState(activeState, shape(Color.rgb(38, 47, 54)))
+                    addState(defaultState, shape(Color.TRANSPARENT))
+                }
+                setOnClickListener {
                     if (inSubpage || inPlayer) {
                         showBackHint()
                         return@setOnClickListener
@@ -244,31 +261,15 @@ class MainActivity : FragmentActivity() {
                     else openTab(tab, focusContent = tab == Tab.SETTINGS || (tab == Tab.FAVORITES && !account.hasSession))
                 }
                 if (tab == Tab.SETTINGS) nextFocusRightId = updateButtonId
-                val focusStyle = onFocusChangeListener
-                setOnFocusChangeListener { view, focused ->
-                    focusStyle?.onFocusChange(view, focused)
-                    cancelPendingTab()
-                    if (focused) {
-                        tabs.forEach { (key, other) ->
-                            if (key != tab && !other.hasFocus()) {
-                                other.background = shape(Color.TRANSPARENT)
-                                other.setTextColor(MUTED); other.compoundDrawables[0]?.setTint(MUTED)
-                            }
-                        }
-                        setTextColor(ACCENT); compoundDrawables[0]?.setTint(ACCENT)
-                    } else {
-                        main.post { if (!destroyed && !sidebar.hasFocus()) refreshTabSelection() }
-                    }
-                    if (focused && activeTab != tab && !inSubpage && !inPlayer) {
-                        val task = Runnable { if (!destroyed && view.hasFocus()) openTab(tab) }
-                        pendingTabLoad = task; main.postDelayed(task, 200)
-                    }
-                }
             }
             sidebar.addView(item, LinearLayout.LayoutParams(-1, pt(if (tab == Tab.SEARCH) 54 else 46)).apply {
                 bottomMargin = pt(if (tab == Tab.SEARCH) 12 else 3)
             })
             tabs[tab] = item
+        }
+        tabs.values.zipWithNext().forEach { (upper, lower) ->
+            upper.nextFocusDownId = lower.id
+            lower.nextFocusUpId = upper.id
         }
         body.addView(View(this).apply { setBackgroundColor(Color.rgb(35, 39, 43)) }, LinearLayout.LayoutParams(pt(1).coerceAtLeast(1), -1))
         stage = object : FrameLayout(this) {
@@ -447,6 +448,16 @@ class MainActivity : FragmentActivity() {
         shell.addView(queueOverlay, FrameLayout.LayoutParams(-1, -1))
         queueUnderlyingRoot = root
         setContentView(shell)
+        shell.viewTreeObserver.addOnGlobalFocusChangeListener { previous, focused ->
+            val tab = tabs.entries.firstOrNull { it.value === focused }?.key
+            if (tab != null) {
+                tabs[activeTab]?.isActivated = false
+                scheduleSidebarTab(tab)
+            } else if (previous is TextView && tabs.containsValue(previous)) {
+                cancelPendingTab()
+                tabs[activeTab]?.isActivated = true
+            }
+        }
         shell.viewTreeObserver.addOnGlobalFocusChangeListener { old, new ->
             dismissBackHint()
             if (new === nowPlaying) {
@@ -573,17 +584,31 @@ class MainActivity : FragmentActivity() {
             }
             return true
         }
+        if (event.keyCode == KeyEvent.KEYCODE_DPAD_UP || event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+            if (event.action == KeyEvent.ACTION_DOWN && sidebar.hasFocus()) {
+                sidebarVerticalDownTime = event.downTime
+                cancelPendingTab()
+            } else if (event.action == KeyEvent.ACTION_UP && sidebarVerticalDownTime == event.downTime) {
+                sidebarVerticalDownTime = null
+                focusedSidebarTab()?.let(::scheduleSidebarTab)
+            }
+        }
         if (event.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
-            if (searchRightDownTime == event.downTime) {
-                if (event.action == KeyEvent.ACTION_UP) searchRightDownTime = null
+            if (sidebarRightDownTime == event.downTime) {
+                if (event.action == KeyEvent.ACTION_UP) sidebarRightDownTime = null
                 return true
             }
-            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 &&
-                tabs[Tab.SEARCH]?.isFocused == true && !inSubpage && !inPlayer
-            ) {
-                searchRightDownTime = event.downTime
-                focusSearchInput()
-                return true
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && !inSubpage && !inPlayer) {
+                val tab = focusedSidebarTab()
+                if (tab != null && (tab == Tab.SEARCH || tab == Tab.FAVORITES || tab != activeTab)) {
+                    sidebarRightDownTime = event.downTime
+                    when (tab) {
+                        Tab.SEARCH -> focusSearchInput()
+                        Tab.FAVORITES -> focusFavoritesContent()
+                        else -> openTab(tab, focusContent = true)
+                    }
+                    return true
+                }
             }
         }
         return super.dispatchKeyEvent(event)
@@ -593,6 +618,23 @@ class MainActivity : FragmentActivity() {
         cancelPendingTab()
         if (activeTab != Tab.SEARCH) openTab(Tab.SEARCH)
         contentHost.findViewById<EditText>(searchInputId)?.requestFocus()
+    }
+
+    private fun focusFavoritesContent() {
+        cancelPendingTab()
+        if (activeTab != Tab.FAVORITES) {
+            openTab(Tab.FAVORITES, focusContent = true)
+            return
+        }
+        currentGrid?.let { grid ->
+            val rows = screen?.rows.orEmpty()
+            if (rows.any { it is MusicRow.Loading }) {
+                focusStage()
+                return
+            }
+            if (rows.any { it is MusicRow.Song || it is MusicRow.Message && it.retry } && grid.requestFocus()) return
+        }
+        if (!restoreFocus(contentHost.findViewById(favoritesActionId))) focusStage()
     }
 
     private fun showQueue() {
@@ -794,9 +836,10 @@ class MainActivity : FragmentActivity() {
         if (!inPlayer && !inSubpage && activeTab != tab) {
             currentGrid?.let { tabPositions[activeTab] = it.selectedPosition.coerceAtLeast(0) }
         }
+        tabs[activeTab]?.isActivated = false
         activeTab = tab; inPlayer = false; inSubpage = false; rankingPage = false
         updateSidebarFocus()
-        refreshTabSelection()
+        tabs[tab]?.isActivated = !sidebar.hasFocus()
         val cached = tabScreens[tab]
         if (cached != null && tab !in setOf(Tab.CHARTS, Tab.SEARCH, Tab.FAVORITES)) {
             ++generation
@@ -807,7 +850,7 @@ class MainActivity : FragmentActivity() {
         when (tab) {
             Tab.HOME -> home()
             Tab.MOODS -> moods()
-            Tab.CHARTS -> showRanking()
+            Tab.CHARTS -> showRanking(focusContent)
             Tab.NEW -> chart(repo.charts[1], false)
             Tab.ARTISTS -> artists()
             Tab.SEARCH -> searchPage(focusContent)
@@ -859,18 +902,22 @@ class MainActivity : FragmentActivity() {
         pendingTabLoad = null
     }
 
+    private fun focusedSidebarTab(): Tab? = tabs.entries.firstOrNull { it.value.isFocused }?.key
+
+    private fun scheduleSidebarTab(tab: Tab) {
+        cancelPendingTab()
+        if (sidebarVerticalDownTime != null || tab == activeTab || inSubpage || inPlayer || !hasWindowFocus()) return
+        val task = Runnable {
+            pendingTabLoad = null
+            if (!destroyed && tabs[tab]?.isFocused == true && hasWindowFocus()) openTab(tab)
+        }
+        pendingTabLoad = task
+        main.postDelayed(task, SIDEBAR_TAB_DELAY_MS)
+    }
+
     private fun cancelPendingChart() {
         pendingChartLoad?.let(main::removeCallbacks)
         pendingChartLoad = null
-    }
-
-    private fun refreshTabSelection() {
-        tabs.forEach { (key, view) ->
-            val selected = view.hasFocus() || (!sidebar.hasFocus() && key == activeTab)
-            view.setTextColor(if (selected) ACCENT else MUTED)
-            view.compoundDrawables[0]?.setTint(if (selected) ACCENT else MUTED)
-            if (!view.hasFocus()) view.background = shape(if (selected) Color.rgb(38, 47, 54) else Color.TRANSPARENT)
-        }
     }
 
     private fun home() = load("听歌模式", "按场景选歌") {
@@ -958,11 +1005,12 @@ class MainActivity : FragmentActivity() {
                 }
                 main.post {
                     if (destroyed || epoch != accountEpoch || activeTab != tab) return@post
+                    val focus = stage.isFocused
                     result.onSuccess { (profile, lists) ->
                         if (currentSong != null && favoriteState == null && !favoriteBusy) currentSong?.let(::refreshFavorite)
-                        showFavorites(profile, lists, focusContent)
+                        showFavorites(profile, lists, focus)
                     }.onFailure {
-                        showAccountError(tab, focusContent)
+                        showAccountError(tab, focus)
                     }
                 }
             }
@@ -976,7 +1024,10 @@ class MainActivity : FragmentActivity() {
             addView(label(tab.title, 30, bold = true), LinearLayout.LayoutParams(-1, pt(70)))
             addView(label("账号内容暂时无法读取，请检查网络或重新登录", 16, MUTED), LinearLayout.LayoutParams(-1, pt(50)))
         }
-        val retry = label("重试", 16, bold = true).apply { gravity = Gravity.CENTER; tvFocus(); setOnClickListener { accountPage(tab, true) } }
+        val retry = label("重试", 16, bold = true).apply {
+            id = favoritesActionId
+            gravity = Gravity.CENTER; tvFocus(); setOnClickListener { accountPage(tab, true) }
+        }
         val logout = label("重新登录", 16, bold = true).apply { gravity = Gravity.CENTER; tvFocus(); setOnClickListener { resetAccount(tab) } }
         val actions = LinearLayout(this).apply { addView(retry, LinearLayout.LayoutParams(pt(140), pt(52))); addView(logout, LinearLayout.LayoutParams(pt(160), pt(52)).apply { marginStart = pt(16) }) }
         page.addView(actions); contentHost.addView(page)
@@ -1024,12 +1075,20 @@ class MainActivity : FragmentActivity() {
             addView(qrLoading, FrameLayout.LayoutParams(-1, -1))
         }
         row.addView(qrSlot, LinearLayout.LayoutParams(pt(240), pt(240)))
-        val info = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_VERTICAL; setPadding(pt(34), 0, 0, 0) }
+        val info = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(pt(34), 0, 0, 0)
+            clipToPadding = false
+        }
         info.addView(label("使用汽水音乐 App 扫码登录", 22, bold = true), LinearLayout.LayoutParams(-1, pt(48)))
         info.addView(label("请在手机上确认登录", 15, MUTED), LinearLayout.LayoutParams(-1, pt(40)))
         val status = label(qrMessage, 15, ACCENT)
         info.addView(status, LinearLayout.LayoutParams(-1, pt(45)))
-        val refresh = label("刷新二维码", 16, bold = true).apply { gravity = Gravity.CENTER; tvFocus() }
+        val refresh = label("刷新二维码", 16, bold = true).apply {
+            id = favoritesActionId
+            gravity = Gravity.CENTER; tvFocus()
+        }
         info.addView(refresh, LinearLayout.LayoutParams(pt(150), pt(50)))
         row.addView(info, LinearLayout.LayoutParams(0, -2, 1f)); page.addView(row, LinearLayout.LayoutParams(-1, 0, 1f))
         contentHost.addView(page)
@@ -1138,7 +1197,7 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    private fun showRanking() {
+    private fun showRanking(focusContent: Boolean) {
         ++generation
         inPlayer = false; inSubpage = false; rankingPage = true
         clearStage()
@@ -1189,6 +1248,7 @@ class MainActivity : FragmentActivity() {
         page.addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
         contentHost.addView(page)
         loadRankingTracks(selectedChart)
+        if (focusContent) tabGrid.requestFocus()
     }
 
     private fun loadRankingTracks(index: Int) {
@@ -1231,7 +1291,8 @@ class MainActivity : FragmentActivity() {
                 val rows = result.getOrElse { listOf(MusicRow.Message("error", it.message ?: "暂时无法加载，请稍后重试", true)) }
                 val value = Screen(title, subtitle, rows.ifEmpty { listOf(MusicRow.Empty(emptyMessage)) }) { load(title, subtitle, emptyMessage, block) }
                 if (tabForResult != null && result.isSuccess && rows.isNotEmpty() && rows.any { it !is MusicRow.Message }) tabScreens[tabForResult] = value
-                render(value, focus = focusResult && !inPlayer && stage.hasFocus())
+                val focus = if (tabForResult == Tab.FAVORITES) stage.isFocused else focusResult && stage.hasFocus()
+                render(value, focus = focus && !inPlayer)
             }
         }
     }
@@ -1244,6 +1305,7 @@ class MainActivity : FragmentActivity() {
             val heading = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
             heading.addView(label(value.title, 30, bold = true), LinearLayout.LayoutParams(0, pt(42), 1f))
             val logout = label("退出登录", 14, bold = true).apply {
+                id = favoritesActionId
                 gravity = Gravity.CENTER; tvFocus(nav = true); setOnClickListener { resetAccount(activeTab) }
             }
             heading.addView(logout, LinearLayout.LayoutParams(pt(100), pt(42)))
@@ -1280,6 +1342,7 @@ class MainActivity : FragmentActivity() {
                     is MusicRow.Message -> row.retry
                     else -> true
                 } }) grid.requestFocus()
+            else if (focus) contentHost.findViewById<View>(favoritesActionId)?.requestFocus()
         }
     }
 
@@ -1706,9 +1769,11 @@ class MainActivity : FragmentActivity() {
         progressTintList = ColorStateList(
             arrayOf(intArrayOf(android.R.attr.state_focused), intArrayOf()), intArrayOf(ACCENT, Color.WHITE),
         )
-        thumb = ProgressThumb(context)
+        val progressThumb = ProgressThumb(context)
+        thumb = progressThumb
         contentDescription = "播放进度，左右键快退或快进十秒"
-        setPadding(pt(4), 0, pt(4), 0)
+        val thumbInset = (progressThumb.intrinsicWidth + 1) / 2
+        setPadding(thumbInset, 0, thumbInset, 0)
         setOnFocusChangeListener { _, focused ->
             if (!focused && remoteSeek != null) { cancelSeekPreview(); updatePlayer() }
         }
@@ -1805,6 +1870,17 @@ class MainActivity : FragmentActivity() {
             accountResumePending = false
             accountPage(activeTab, accountResumeFocus)
         } else accountResumePending = false
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            focusedSidebarTab()?.let(::scheduleSidebarTab)
+        } else {
+            sidebarVerticalDownTime = null
+            sidebarRightDownTime = null
+            cancelPendingTab()
+        }
     }
 
     override fun onStop() {
