@@ -178,6 +178,13 @@ internal class SodaAccount(private val context: Context) {
     }
 
     fun cookieForRequest(): String = cookie
+    fun setFavorite(trackId: String, liked: Boolean) {
+        if (cookie.isBlank()) error("请先登录")
+        val media = org.json.JSONArray().put(JSONObject().put("type", "track").put("id", trackId))
+        val body = JSONObject().put("media", media).apply { if (liked) put("scene", "") }.toString()
+        val path = if (liked) "/luna/pc/me/collection/media" else "/luna/pc/me/collection/media/delete"
+        api(path, emptyMap(), cookie, body)
+    }
     fun logout() { cookie = ""; token = ""; manager.cookieStore.removeAll(); prefs.edit().remove("session").apply() }
 
     private fun passport(method: String, path: String, extra: Map<String, String>, body: String?): JSONObject {
@@ -186,16 +193,18 @@ internal class SodaAccount(private val context: Context) {
         return JSONObject(request(method, "https://api.qishui.com$path?${form(params.toSortedMap())}", body, passport = true))
     }
 
-    private fun api(path: String, extra: Map<String, String>, session: String): JSONObject {
+    private fun api(path: String, extra: Map<String, String>, session: String, body: String? = null): JSONObject {
         val params = linkedMapOf("aid" to "386088", "app_name" to "luna_pc", "region" to "cn", "geo_region" to "cn", "os_region" to "cn", "device_id" to deviceId, "iid" to deviceId, "fp" to deviceId, "version_name" to "3.3.0", "version_code" to "30030000", "channel" to "official", "build_mode" to "master", "ac" to "wifi", "tz_name" to "Asia/Shanghai", "device_platform" to "windows", "device_type" to "Windows", "os_version" to "Windows 11")
         params.putAll(extra)
-        val result = JSONObject(request("GET", "https://api.qishui.com$path?${form(params)}", null, session = session))
+        val method = if (body == null) "GET" else "POST"
+        val result = JSONObject(request(method, "https://api.qishui.com$path?${form(params)}", body, session = session, jsonBody = body != null))
         val status = result.optInt("status_code", 0)
+        if (body != null && status != 0) Log.w("SodaFavorite", "write_status=$status")
         if (status != 0) error(if (status == 1000003) "登录已失效，请重新扫码" else "账号内容暂时不可用，请重试")
         return result
     }
 
-    private fun request(method: String, address: String, body: String?, passport: Boolean = false, session: String = "", expectJson: Boolean = true): String {
+    private fun request(method: String, address: String, body: String?, passport: Boolean = false, session: String = "", expectJson: Boolean = true, jsonBody: Boolean = false): String {
         val url = URL(address); val connection = url.openConnection() as HttpURLConnection
         try {
             connection.connectTimeout = 12_000; connection.readTimeout = 15_000; connection.instanceFollowRedirects = false
@@ -209,11 +218,12 @@ internal class SodaAccount(private val context: Context) {
                 if (header.isNotBlank()) connection.setRequestProperty("Cookie", header)
             } else if (session.isNotBlank()) connection.setRequestProperty("Cookie", session)
             if (body != null) {
-                connection.doOutput = true; connection.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+                connection.doOutput = true; connection.setRequestProperty("Content-Type", if (jsonBody) "application/json" else "application/x-www-form-urlencoded")
                 connection.setRequestProperty("x-ss-stub", MessageDigest.getInstance("MD5").digest(body.toByteArray()).joinToString("") { "%02X".format(it) })
                 connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
             }
             val code = connection.responseCode
+            if (jsonBody && code !in 200..299) Log.w("SodaFavorite", "write_http_status=$code")
             if (!expectJson) Log.w("SodaLogin", "redirect_http_status=$code")
             if (passport) {
                 responseDateMs = connection.date

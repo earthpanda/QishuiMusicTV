@@ -9,6 +9,11 @@ val designProperties = Properties().apply {
 }
 val designHeight = designProperties.getProperty("design.height").toInt().also { require(it > 0) }
 
+val signingPropertiesFile = gradle.gradleUserHomeDir.resolve("qishui-music-tv-signing.properties")
+val localSigningProperties = signingPropertiesFile.takeIf { it.isFile }?.let { propertiesFile ->
+    Properties().apply { propertiesFile.inputStream().use { load(it) } }
+}
+
 val playbackSdkDir = rootProject.layout.projectDirectory.dir("../PlaybackSDK").asFile
 fun buildPlaybackSdk(variant: String) = tasks.register<Exec>("buildPlaybackSdk$variant") {
     workingDir(playbackSdkDir)
@@ -65,12 +70,26 @@ android {
         buildConfigField("int", "DESIGN_HEIGHT", designHeight.toString())
     }
 
+    val localSigning = localSigningProperties?.let { properties ->
+        fun requiredProperty(name: String): String =
+            requireNotNull(properties.getProperty(name)?.takeIf { it.isNotBlank() }) { "Missing signing property: $name" }
+
+        signingConfigs.create("local") {
+            storeFile = signingPropertiesFile.parentFile.resolve(requiredProperty("storeFile"))
+            storePassword = requiredProperty("storePassword")
+            keyAlias = requiredProperty("keyAlias")
+            keyPassword = requiredProperty("keyPassword")
+        }
+    }
+
     buildTypes {
         getByName("debug") {
+            if (localSigning != null) signingConfig = localSigning
             isMinifyEnabled = false
             isShrinkResources = false
         }
         getByName("release") {
+            signingConfig = localSigning
             isMinifyEnabled = false
             isShrinkResources = false
         }
@@ -88,6 +107,7 @@ android {
 }
 
 dependencies {
+    implementation(project(":app-updater"))
     implementation("androidx.leanback:leanback:1.2.0")
     implementation("androidx.recyclerview:recyclerview:1.4.0")
     implementation("com.google.zxing:core:3.5.3")

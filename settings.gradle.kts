@@ -19,4 +19,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "QishuiMusicTV"
-include(":app")
+include(":app", ":app-updater")

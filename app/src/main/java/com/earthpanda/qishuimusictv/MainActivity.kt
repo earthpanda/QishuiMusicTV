@@ -24,13 +24,16 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.widget.AppCompatSeekBar
 import androidx.fragment.app.FragmentActivity
 import androidx.leanback.widget.HorizontalGridView
 import androidx.leanback.widget.VerticalGridView
+import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.RecyclerView
 import com.bumptech.glide.Glide
+import com.example.appupdater.AppUpdater
 import com.ai.playback.AndroidPlayer
 import com.ai.playback.CommandResult
 import com.ai.playback.NetworkRedirectResolver
@@ -51,8 +54,9 @@ import java.util.concurrent.Executors
 private enum class Tab(val title: String, val icon: Int) {
     SEARCH("搜索", R.drawable.ic_nav_search), HOME("推荐", R.drawable.ic_nav_home), MOODS("心情与类型", R.drawable.ic_nav_moods),
     CHARTS("排行榜", R.drawable.ic_nav_charts), NEW("新歌", R.drawable.ic_nav_music), ARTISTS("歌手", R.drawable.ic_nav_artist),
-    FAVORITES("我喜欢", R.drawable.ic_nav_favorite), PLAYLISTS("我的歌单", R.drawable.ic_nav_playlist)
+    FAVORITES("我喜欢", R.drawable.ic_nav_favorite), SETTINGS("设置", R.drawable.ic_nav_settings)
 }
+private const val UPDATE_REPOSITORY = "earthpanda/QishuiMusicTV"
 private enum class SearchKind(val title: String) { ALL("综合"), TRACK("歌曲"), ARTIST("歌手"), ALBUM("专辑"), PLAYLIST("歌单") }
 private data class Screen(val title: String, val subtitle: String, val rows: List<MusicRow>, val retry: (() -> Unit)? = null)
 private data class Lyric(val atMs: Long, val text: String)
@@ -65,8 +69,6 @@ class MainActivity : FragmentActivity() {
     private val accountWorker = Executors.newSingleThreadExecutor()
     private val account by lazy { SodaAccount(applicationContext) }
     private var accountEpoch = 0
-    private var accountProfile: AccountProfile? = null
-    private var accountLists: List<AccountPlaylist>? = null
     private var qrBitmap: Bitmap? = null
     private var qrDeadlineElapsedMs = 0L
     private var qrReadyElapsedMs = 0L
@@ -102,12 +104,26 @@ class MainActivity : FragmentActivity() {
     private lateinit var footerPlay: TextView
     private lateinit var footerPrevious: TextView
     private lateinit var footerNext: TextView
+    private lateinit var footerFavorite: ImageView
+    private lateinit var queueOverlay: FrameLayout
+    private lateinit var queuePanel: LinearLayout
+    private lateinit var queueList: VerticalGridView
+    private lateinit var queueTitle: TextView
+    private lateinit var queueEmpty: TextView
+    private lateinit var queueClose: TextView
+    private lateinit var queueUnderlyingRoot: ViewGroup
+    private lateinit var queueAdapter: PlaybackQueueAdapter
+    private var queueFocusOrigin: WeakReference<View>? = null
+    private var favoriteState: Boolean? = null
+    private var favoriteBusy = false
+    private var favoriteGeneration = 0
     private var lastFocusedControl: View? = null
     private var contentDownTime: Long? = null
     private var footerRightDownTime: Long? = null
     private lateinit var footerElapsed: TextView
     private lateinit var footerDuration: TextView
     private val tabs = mutableMapOf<Tab, TextView>()
+    private val updateButtonId = View.generateViewId()
     private var activeTab = Tab.HOME
     private var generation = 0
     private var playbackGeneration = 0
@@ -166,8 +182,10 @@ class MainActivity : FragmentActivity() {
             View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
             View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
         buildShell()
+        lifecycleScope.launch(Dispatchers.IO) { AppUpdater.cleanupInstalled(applicationContext) }
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                if (::queueOverlay.isInitialized && queueOverlay.visibility == View.VISIBLE) { hideQueue(); return }
                 dismissBackHint()
                 dismissDetailsGuide()
                 if (inPlayer) { leavePlayer(); return }
@@ -191,9 +209,9 @@ class MainActivity : FragmentActivity() {
         sidebar = object : LinearLayout(this) {
             override fun dispatchKeyEvent(event: KeyEvent): Boolean {
                 if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN &&
-                    tabs[Tab.PLAYLISTS]?.hasFocus() == true && currentSong == null) return true
+                    tabs[Tab.SETTINGS]?.hasFocus() == true && currentSong == null) return true
                 if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount > 0 &&
-                    ((event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN && tabs[Tab.PLAYLISTS]?.hasFocus() == true) ||
+                    ((event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN && tabs[Tab.SETTINGS]?.hasFocus() == true) ||
                         (event.keyCode == KeyEvent.KEYCODE_DPAD_UP && tabs[Tab.SEARCH]?.hasFocus() == true))) return true
                 return super.dispatchKeyEvent(event)
             }
@@ -203,6 +221,7 @@ class MainActivity : FragmentActivity() {
         body.addView(sidebar, LinearLayout.LayoutParams(pt(182), -1))
         sidebar.addView(label("♫  汽水音乐", 19, bold = true), LinearLayout.LayoutParams(-1, pt(48)))
         Tab.entries.forEach { tab ->
+            if (tab == Tab.SETTINGS) sidebar.addView(View(this), LinearLayout.LayoutParams(1, 0, 1f))
             if (tab == Tab.FAVORITES) {
                 sidebar.addView(label("我的音乐", 12, MUTED).apply {
                     gravity = Gravity.BOTTOM; setPadding(pt(14), 0, 0, pt(5))
@@ -220,8 +239,10 @@ class MainActivity : FragmentActivity() {
                         return@setOnClickListener
                     }
                     cancelPendingTab()
-                    if (tab == Tab.HOME && activeTab == Tab.HOME) mode(null) else openTab(tab)
+                    if (tab == Tab.HOME && activeTab == Tab.HOME) mode(null)
+                    else openTab(tab, focusContent = tab == Tab.SETTINGS)
                 }
+                if (tab == Tab.SETTINGS) nextFocusRightId = updateButtonId
                 val focusStyle = onFocusChangeListener
                 setOnFocusChangeListener { view, focused ->
                     focusStyle?.onFocusChange(view, focused)
@@ -248,7 +269,6 @@ class MainActivity : FragmentActivity() {
             })
             tabs[tab] = item
         }
-        sidebar.addView(View(this), LinearLayout.LayoutParams(1, 0, 1f))
         body.addView(View(this).apply { setBackgroundColor(Color.rgb(35, 39, 43)) }, LinearLayout.LayoutParams(pt(1).coerceAtLeast(1), -1))
         stage = object : FrameLayout(this) {
             override fun dispatchKeyEvent(event: KeyEvent): Boolean = handleStageKey(event) || super.dispatchKeyEvent(event)
@@ -274,6 +294,7 @@ class MainActivity : FragmentActivity() {
         }
         nowPlaying = LinearLayout(this).apply {
             id = View.generateViewId(); orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
             setPadding(pt(16), 0, pt(16), 0)
             setOnClickListener { if (currentSong != null) showPlayer() }
             setOnFocusChangeListener { _, _ -> styleNowPlaying() }
@@ -283,13 +304,37 @@ class MainActivity : FragmentActivity() {
         val songText = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_VERTICAL; setPadding(pt(10), 0, 0, 0) }
         footerTitle = label("还没有播放", 13, TEXT, true).apply { maxLines = 1 }
         footerArtist = label("", 11, MUTED).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }
-        songText.addView(footerTitle, LinearLayout.LayoutParams(-2, -2))
-        songText.addView(footerArtist, LinearLayout.LayoutParams(-2, -2).apply { topMargin = pt(3) })
-        nowPlaying.addView(songText, LinearLayout.LayoutParams(-2, pt(50)))
+        footerFavorite = ImageView(this).apply {
+            id = View.generateViewId()
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setPadding(pt(6), pt(5), pt(6), pt(5))
+            tvFocus(nav = true)
+            setOnClickListener { toggleFavorite() }
+            visibility = View.GONE
+            val focusStyle = onFocusChangeListener
+            setOnFocusChangeListener { view, focused ->
+                focusStyle?.onFocusChange(view, focused)
+                updateFavorite()
+            }
+        }
+        val titleRow = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(footerTitle, LinearLayout.LayoutParams(-2, -2))
+            addView(footerFavorite, LinearLayout.LayoutParams(pt(34), pt(28)).apply { marginStart = pt(4) })
+        }
+        songText.addView(titleRow, LinearLayout.LayoutParams(-2, -2))
+        songText.addView(footerArtist, LinearLayout.LayoutParams(-2, -2).apply { topMargin = pt(2) })
+        nowPlaying.addView(songText, LinearLayout.LayoutParams(-2, -2))
         nowPlaying.marqueeOnFocus(footerTitle)
         val nowPlayingArea = FrameLayout(this).apply {
             setPadding(0, 0, pt(32), 0)
             addView(nowPlaying, FrameLayout.LayoutParams(-2, pt(64), Gravity.START or Gravity.CENTER_VERTICAL))
+            addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
+                val textWidth = view.width - view.paddingRight - pt(44 + 16 + 16 + 10)
+                val titleWidth = (textWidth - pt(38)).coerceAtLeast(0)
+                if (footerTitle.maxWidth != titleWidth) footerTitle.maxWidth = titleWidth
+                if (footerArtist.maxWidth != textWidth.coerceAtLeast(0)) footerArtist.maxWidth = textWidth.coerceAtLeast(0)
+            }
         }
         footer.addView(nowPlayingArea, LinearLayout.LayoutParams(0, pt(64), 1f))
 
@@ -306,10 +351,13 @@ class MainActivity : FragmentActivity() {
             controls.addView(this, LinearLayout.LayoutParams(pt(40), pt(40)))
         }
         footerPrevious = footerControl("|◀") { step(-1) }.apply { contentDescription = "上一首"; id = View.generateViewId() }
-        footerPrevious.nextFocusLeftId = nowPlaying.id
+        footerPrevious.nextFocusLeftId = footerFavorite.id
+        footerFavorite.nextFocusLeftId = nowPlaying.id
+        footerFavorite.nextFocusRightId = footerPrevious.id
+        footerFavorite.nextFocusDownId = seekBar!!.id
         controls.addView(View(this), LinearLayout.LayoutParams(pt(14), pt(1)))
         footerPlay = footerControl("▶") { togglePlayback() }.apply { id = View.generateViewId() }
-        tabs[Tab.ARTISTS]?.nextFocusDownId = footerPlay.id
+        tabs[Tab.SETTINGS]?.nextFocusDownId = footerPlay.id
         fun stylePlayButton(focused: Boolean) {
             footerPlay.background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL; setColor(if (focused) ACCENT else Color.WHITE)
@@ -333,7 +381,9 @@ class MainActivity : FragmentActivity() {
         center.addView(timeline, LinearLayout.LayoutParams(-1, pt(24)))
         footer.addView(center, LinearLayout.LayoutParams(pt(430), pt(64)))
 
-        footer.addView(View(this), LinearLayout.LayoutParams(0, pt(64), 1f))
+        footer.addView(label("按 MENU 弹出播放队列", 12, MUTED).apply {
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+        }, LinearLayout.LayoutParams(0, pt(64), 1f))
         root.addView(footer, LinearLayout.LayoutParams(-1, pt(74)))
         backHint = navigationHint(R.string.press_back_up)
         detailsGuide = navigationHint(R.string.details_guide, Color.rgb(194, 151, 89))
@@ -347,6 +397,51 @@ class MainActivity : FragmentActivity() {
                 bottomMargin = pt(84)
             })
         }
+        queueOverlay = FrameLayout(this).apply {
+            visibility = View.GONE; isClickable = true; setBackgroundColor(0x99000000.toInt())
+            setOnClickListener { hideQueue() }
+        }
+        queuePanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(pt(20), pt(22), pt(20), pt(14))
+            setBackgroundColor(Color.rgb(20, 21, 23)); isClickable = true
+            elevation = pt(16).toFloat(); clipChildren = false; clipToPadding = false
+        }
+        val queueHeader = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        queueTitle = label("播放队列", 20, bold = true)
+        queueHeader.addView(queueTitle, LinearLayout.LayoutParams(0, pt(48), 1f))
+        queueClose = label("×", 28, MUTED).apply {
+            gravity = Gravity.CENTER; tvFocus(nav = true); contentDescription = "关闭播放队列"
+            isFocusableInTouchMode = true
+            setOnClickListener { hideQueue() }
+        }
+        queueHeader.addView(queueClose, LinearLayout.LayoutParams(pt(44), pt(44)))
+        queuePanel.addView(queueHeader)
+        queuePanel.addView(View(this).apply { setBackgroundColor(Color.rgb(48, 48, 48)) }, LinearLayout.LayoutParams(-1, pt(1).coerceAtLeast(1)))
+        val queueContent = FrameLayout(this)
+        queueList = VerticalGridView(this).apply {
+            setNumColumns(1); setVerticalSpacing(pt(4)); itemAnimator = null
+            clipChildren = false; clipToPadding = false; setPadding(pt(4), pt(10), pt(4), pt(10))
+        }
+        queueAdapter = PlaybackQueueAdapter { song ->
+            if (song.id != currentSong?.id) {
+                play(song, fromQueue = true)
+            } else if (player?.state?.value?.phase != PlaybackPhase.PLAYING && !playbackLoading) {
+                togglePlayback()
+            }
+        }
+        queueList.adapter = queueAdapter
+        queueList.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+            override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+                queueAdapter.onViewportChanged(recyclerView)
+            }
+        })
+        queueContent.addView(queueList, FrameLayout.LayoutParams(-1, -1))
+        queueEmpty = label("播放队列为空", 15, MUTED).apply { gravity = Gravity.CENTER; visibility = View.GONE }
+        queueContent.addView(queueEmpty, FrameLayout.LayoutParams(-1, -1))
+        queuePanel.addView(queueContent, LinearLayout.LayoutParams(-1, 0, 1f))
+        queueOverlay.addView(queuePanel, FrameLayout.LayoutParams(pt(360), -1, Gravity.END))
+        shell.addView(queueOverlay, FrameLayout.LayoutParams(-1, -1))
+        queueUnderlyingRoot = root
         setContentView(shell)
         shell.viewTreeObserver.addOnGlobalFocusChangeListener { old, new ->
             dismissBackHint()
@@ -408,7 +503,7 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun styleNowPlaying() {
-        val focused = nowPlaying.hasFocus()
+        val focused = nowPlaying.isFocused
         val guided = ::detailsGuide.isInitialized && detailsGuide.visibility == View.VISIBLE
         nowPlaying.background = when {
             focused -> shape(Color.rgb(52, 66, 77), ACCENT)
@@ -429,9 +524,9 @@ class MainActivity : FragmentActivity() {
 
     private fun handleFooterKey(event: KeyEvent): Boolean {
         if (event.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
-            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && nowPlaying.hasFocus()) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && nowPlaying.isFocused) {
                 footerRightDownTime = event.downTime
-                if (!restoreFocus(nowPlayingFocusOrigin?.get())) {
+                if (!restoreFocus(nowPlayingFocusOrigin?.get()) && !restoreFocus(footerFavorite)) {
                     if (!restoreFocus(footerPrevious)) restoreFocus(footerPlay)
                 }
                 return true
@@ -461,6 +556,76 @@ class MainActivity : FragmentActivity() {
             return true
         }
         return false
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (::queueOverlay.isInitialized && queueOverlay.visibility == View.VISIBLE && event.keyCode == KeyEvent.KEYCODE_BACK) {
+            if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) hideQueue()
+            return true
+        }
+        if (event.keyCode == KeyEvent.KEYCODE_MENU) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                if (queueOverlay.visibility == View.VISIBLE) hideQueue() else showQueue()
+            }
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun showQueue() {
+        cancelPendingTab()
+        cancelPendingChart()
+        pendingSearchTab?.let(main::removeCallbacks)
+        pendingSearchTab = null
+        cancelSeekPreview(); dismissBackHint(); dismissDetailsGuide()
+        queueFocusOrigin = currentFocus?.let { WeakReference(it) }
+        queueUnderlyingRoot.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+        queueUnderlyingRoot.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        queueOverlay.visibility = View.VISIBLE
+        updateSongListPlayback(playing = false)
+        refreshQueue()
+        queueOverlay.post {
+            if (queueOverlay.visibility == View.VISIBLE) {
+                if (queue.isEmpty()) queueClose.requestFocus() else if (!queueList.requestFocus()) queueClose.requestFocus()
+            }
+        }
+    }
+
+    private fun hideQueue() {
+        queueOverlay.visibility = View.GONE
+        queueAdapter.setPlaying(false)
+        updateSongListPlayback()
+        queueUnderlyingRoot.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+        queueUnderlyingRoot.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        val origin = queueFocusOrigin?.get(); queueFocusOrigin = null
+        if (restoreFocus(origin)) return
+        if (inPlayer) restoreFocus(nowPlaying)
+        else if (!focusContent()) tabs[activeTab]?.requestFocus()
+    }
+
+    private fun refreshQueue() {
+        queueTitle.text = "播放队列 · ${queue.size} 首"
+        queueEmpty.visibility = if (queue.isEmpty()) View.VISIBLE else View.GONE
+        queueList.visibility = if (queue.isEmpty()) View.GONE else View.VISIBLE
+        queueAdapter.update(queue, currentSong?.id)
+        queueAdapter.setPlaying(player?.state?.value?.phase == PlaybackPhase.PLAYING)
+        if (queue.isNotEmpty()) queueList.setSelectedPosition(queueAdapter.currentPosition.coerceAtLeast(0))
+    }
+
+    private fun attachMusicGrid(grid: VerticalGridView, adapter: MusicRowsAdapter) {
+        grid.adapter = adapter
+        currentGrid = grid
+        updateSongListPlayback()
+        grid.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+            override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+                adapter.onViewportChanged(recyclerView)
+            }
+        })
+    }
+
+    private fun updateSongListPlayback(playing: Boolean = player?.state?.value?.phase == PlaybackPhase.PLAYING) {
+        val adapter = currentGrid?.adapter as? MusicRowsAdapter ?: return
+        adapter.setPlayback(currentSong?.id, playing && queueOverlay.visibility != View.VISIBLE)
     }
 
     private fun handleStageKey(event: KeyEvent): Boolean {
@@ -610,7 +775,7 @@ class MainActivity : FragmentActivity() {
         updateSidebarFocus()
         refreshTabSelection()
         val cached = tabScreens[tab]
-        if (cached != null && tab !in setOf(Tab.CHARTS, Tab.SEARCH, Tab.FAVORITES, Tab.PLAYLISTS)) {
+        if (cached != null && tab !in setOf(Tab.CHARTS, Tab.SEARCH, Tab.FAVORITES)) {
             ++generation
             render(cached, focus = focusContent, position = tabPositions[tab] ?: 0)
             return
@@ -623,8 +788,39 @@ class MainActivity : FragmentActivity() {
             Tab.NEW -> chart(repo.charts[1], false)
             Tab.ARTISTS -> artists()
             Tab.SEARCH -> searchPage(focusContent)
-            Tab.FAVORITES, Tab.PLAYLISTS -> accountPage(tab, focusContent)
+            Tab.FAVORITES -> accountPage(tab, focusContent)
+            Tab.SETTINGS -> showSettings(focusContent)
         }
+    }
+
+    private fun showSettings(focusContent: Boolean) {
+        ++generation
+        screen = null
+        clearStage()
+        val page = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(pt(24), pt(24), pt(24), pt(24))
+        }
+        val version = label("当前版本 ${BuildConfig.VERSION_NAME}", 26, bold = true).apply {
+            gravity = Gravity.CENTER
+        }
+        page.addView(version, LinearLayout.LayoutParams(-1, -2))
+        val checkUpdate = label("检测更新", 17, bold = true).apply {
+            id = updateButtonId
+            gravity = Gravity.CENTER
+            tvFocus()
+            accessibilityDelegate = object : View.AccessibilityDelegate() {
+                override fun onInitializeAccessibilityNodeInfo(host: View, info: android.view.accessibility.AccessibilityNodeInfo) {
+                    super.onInitializeAccessibilityNodeInfo(host, info)
+                    info.className = android.widget.Button::class.java.name
+                }
+            }
+            setOnClickListener { AppUpdater.checkAndPrompt(this@MainActivity, lifecycleScope, UPDATE_REPOSITORY) }
+        }
+        page.addView(checkUpdate, LinearLayout.LayoutParams(pt(180), pt(48)).apply { topMargin = pt(20) })
+        contentHost.addView(page, FrameLayout.LayoutParams(-1, -1))
+        if (focusContent) checkUpdate.requestFocus()
     }
 
     private fun enterSubpage() {
@@ -715,8 +911,7 @@ class MainActivity : FragmentActivity() {
     private fun playlist(playlist: SodaPlaylist) {
         enterSubpage()
         load(playlist.title, "汽水歌单", "歌单暂时没有歌曲") {
-            val session = if (activeTab == Tab.PLAYLISTS || activeTab == Tab.FAVORITES) account.cookieForRequest() else ""
-            repo.playlist(playlist, session).mapIndexed { i, song -> MusicRow.Song("playlist:${song.id}", song, i + 1) }
+            repo.playlist(playlist).mapIndexed { i, song -> MusicRow.Song("playlist:${song.id}", song, i + 1) }
         }
     }
 
@@ -741,8 +936,8 @@ class MainActivity : FragmentActivity() {
                 main.post {
                     if (destroyed || epoch != accountEpoch || activeTab != tab) return@post
                     result.onSuccess { (profile, lists) ->
-                        accountProfile = profile; accountLists = lists
-                        showAccountContent(tab, profile, lists, focusContent)
+                        if (currentSong != null && favoriteState == null && !favoriteBusy) currentSong?.let(::refreshFavorite)
+                        showFavorites(profile, lists, focusContent)
                     }.onFailure {
                         showAccountError(tab, focusContent)
                     }
@@ -766,31 +961,29 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun resetAccount(tab: Tab) {
+        ++favoriteGeneration; favoriteState = null; favoriteBusy = false; updateFavorite()
         ++accountEpoch; qrTask?.let(main::removeCallbacks); qrTask = null
-        accountProfile = null; accountLists = null; qrBitmap = null; qrDeadlineElapsedMs = 0
+        qrBitmap = null; qrDeadlineElapsedMs = 0
         qrScanned = false; qrNeedsManualRefresh = false; qrAutoRefreshes = 0; qrPollFailures = 0
         accountWorker.execute {
             account.logout()
-            main.post { if (!destroyed && activeTab == tab) accountPage(tab, true) }
+            main.post {
+                if (destroyed) return@post
+                updateFavorite()
+                if (activeTab == tab) accountPage(tab, true)
+            }
         }
     }
 
-    private fun showAccountContent(tab: Tab, profile: AccountProfile, lists: List<AccountPlaylist>, focusContent: Boolean) {
-        if (tab == Tab.FAVORITES) {
-            val liked = lists.firstOrNull { it.type == 1 } ?: lists.singleOrNull { it.title == "我喜欢的音乐" || it.title == "喜欢的音乐" }
-            if (liked == null) {
-                render(Screen("我喜欢", profile.name, listOf(MusicRow.Empty("暂时没有喜欢的歌曲"))), focus = focusContent)
-                return
-            }
-            load("我喜欢", profile.name, "暂时没有喜欢的歌曲") {
-                repo.playlist(SodaPlaylist(liked.id, liked.title, liked.count, liked.cover), account.cookieForRequest())
-                    .mapIndexed { i, song -> MusicRow.Song("liked:${song.id}", song, i + 1) }
-            }
-        } else {
-            val rows = lists.chunked(4).mapIndexed { index, chunk ->
-                MusicRow.Shelf("mine:$index", "", chunk.map { MusicCard.Playlist(SodaPlaylist(it.id, it.title, it.count, it.cover)) })
-            }.ifEmpty { listOf(MusicRow.Empty("还没有歌单")) }
-            render(Screen("我的歌单", "${profile.name} · ${lists.size} 个歌单", rows), focus = focusContent)
+    private fun showFavorites(profile: AccountProfile, lists: List<AccountPlaylist>, focusContent: Boolean) {
+        val liked = favoritePlaylist(lists)
+        if (liked == null) {
+            render(Screen("我喜欢", profile.name, listOf(MusicRow.Empty("暂时没有喜欢的歌曲"))), focus = focusContent)
+            return
+        }
+        load("我喜欢", profile.name, "暂时没有喜欢的歌曲") {
+            repo.playlist(SodaPlaylist(liked.id, liked.title, liked.count, liked.cover), account.cookieForRequest())
+                .mapIndexed { i, song -> MusicRow.Song("liked:${song.id}", song, i + 1) }
         }
     }
 
@@ -947,10 +1140,9 @@ class MainActivity : FragmentActivity() {
             setVerticalSpacing(pt(10)); itemAnimator = null; clipChildren = true; clipToPadding = true; setItemViewCacheSize(6)
         }
         val adapter = MusicRowsAdapter(::cardClick, { play(it) }, { loadRankingTracks(selectedChart) })
-        list.adapter = adapter
+        attachMusicGrid(list, adapter)
         page.addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
         contentHost.addView(page)
-        currentGrid = list
         loadRankingTracks(selectedChart)
     }
 
@@ -1003,7 +1195,7 @@ class MainActivity : FragmentActivity() {
         screen = value
         clearStage()
         val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pt(40), pt(29), pt(34), pt(20)); clipChildren = true; clipToPadding = true }
-        if (activeTab in setOf(Tab.FAVORITES, Tab.PLAYLISTS) && !inSubpage && account.hasSession) {
+        if (activeTab == Tab.FAVORITES && !inSubpage && account.hasSession) {
             val heading = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
             heading.addView(label(value.title, 30, bold = true), LinearLayout.LayoutParams(0, pt(42), 1f))
             val logout = label("退出登录", 14, bold = true).apply {
@@ -1020,9 +1212,8 @@ class MainActivity : FragmentActivity() {
             setVerticalSpacing(pt(10)); itemAnimator = null; clipChildren = true; clipToPadding = true; setItemViewCacheSize(6)
         }
         val adapter = MusicRowsAdapter(::cardClick, { play(it) }, { value.retry?.invoke() })
-        grid.adapter = adapter
+        attachMusicGrid(grid, adapter)
         page.addView(grid, LinearLayout.LayoutParams(-1, 0, 1f)); contentHost.addView(page)
-        currentGrid = grid
         val pagedArtists = activeTab == Tab.ARTISTS && !inSubpage && value.rows.all { it is MusicRow.Shelf && it.singerGrid }
         var visibleCount = if (pagedArtists) maxOf(4, position + 2).coerceAtMost(value.rows.size) else value.rows.size
         var pagePending = false
@@ -1085,7 +1276,7 @@ class MainActivity : FragmentActivity() {
         }
         lateinit var submitSearch: () -> Unit
         val adapter = MusicRowsAdapter(::cardClick, { play(it) }, { submitSearch() })
-        grid.adapter = adapter; currentGrid = grid
+        attachMusicGrid(grid, adapter)
         page.addView(grid, LinearLayout.LayoutParams(-1, 0, 1f)); contentHost.addView(page)
         button.nextFocusDownId = tabGrid.id
         input.nextFocusDownId = tabGrid.id
@@ -1173,15 +1364,18 @@ class MainActivity : FragmentActivity() {
     private fun play(song: Track, fromQueue: Boolean = false) {
         if (!inPlayer && !fromQueue) {
             queue = (currentGrid?.adapter as? MusicRowsAdapter)?.currentList?.filterIsInstance<MusicRow.Song>()?.map { it.track }.orEmpty()
+            if (queue.none { it.id == song.id }) queue = listOf(song)
         }
         main.removeCallbacks(expireSeek)
         seekPendingMs = null; seekPreviewMs = null
         cancelSeekPreview()
         currentSong = song; note = ""; lyrics = emptyList(); lyricOffsetMs = null; prepared = false; playbackLoading = true; lyricsLoading = true
+        refreshFavorite(song)
         val token = ++playbackGeneration
         playbackStartJob?.cancel(); playbackStartJob = null
         observeJob?.cancel(); observeJob = null
         closePlayer()
+        if (queueOverlay.visibility == View.VISIBLE) refreshQueue()
         footerTitle.text = song.title; footerArtist.text = song.artistName
         nowPlaying.contentDescription = "${song.title}，${song.artistName}"
         Glide.with(footerCover).clear(footerCover); footerCover.setImageDrawable(null)
@@ -1292,6 +1486,8 @@ class MainActivity : FragmentActivity() {
             nowPlaying.isFocusable = hasSong
         }
         val playing = state?.phase == PlaybackPhase.PLAYING
+        if (queueOverlay.visibility == View.VISIBLE) queueAdapter.setPlaying(playing)
+        updateSongListPlayback(playing)
         if (::footerPlay.isInitialized) {
             footerPlay.text = if (playing) "Ⅱ" else "▶"
             footerPlay.contentDescription = if (playing) "暂停" else "播放"
@@ -1316,6 +1512,82 @@ class MainActivity : FragmentActivity() {
         if (inPlayer) {
             val index = lyricOffsetMs?.let { offset -> lyrics.indexOfLast { it.atMs <= actualPos + offset } } ?: -1
             playerDetails.update(note, lyricsLoading, index)
+        }
+    }
+
+    private fun updateFavorite() {
+        if (!::footerFavorite.isInitialized) return
+        val hasSong = currentSong != null
+        footerFavorite.visibility = if (hasSong) View.VISIBLE else View.GONE
+        footerFavorite.isFocusable = hasSong
+        footerFavorite.setImageResource(if (favoriteState == true) R.drawable.ic_player_heart_filled else R.drawable.ic_player_heart_outline)
+        footerFavorite.imageTintList = ColorStateList.valueOf(
+            when {
+                favoriteState == true -> Color.rgb(242, 85, 99)
+                footerFavorite.isFocused -> TEXT
+                else -> MUTED
+            },
+        )
+        footerFavorite.imageAlpha = if (favoriteBusy) 128 else 255
+        footerFavorite.contentDescription = when {
+            favoriteBusy -> "正在获取喜欢状态"
+            !account.hasSession -> "登录后喜欢歌曲"
+            favoriteState == true -> "已喜欢，点击取消喜欢"
+            favoriteState == false -> "喜欢这首歌"
+            else -> "喜欢状态未知"
+        }
+    }
+
+    private fun favoritePlaylist(lists: List<AccountPlaylist>): AccountPlaylist? =
+        lists.firstOrNull { it.type == 1 } ?: lists.singleOrNull { it.title in setOf("我喜欢的音乐", "喜欢的音乐") }
+
+    private fun readFavorite(trackId: String): Boolean? {
+        val profile = account.profile()
+        val liked = favoritePlaylist(account.playlists(profile)) ?: return null
+        val tracks = repo.playlist(SodaPlaylist(liked.id, liked.title, liked.count, liked.cover), account.cookieForRequest())
+        if (tracks.any { it.id == trackId }) return true
+        return if (liked.count <= tracks.size && tracks.size < 500) false else null
+    }
+
+    private fun refreshFavorite(song: Track) {
+        val token = ++favoriteGeneration
+        favoriteState = null
+        favoriteBusy = account.hasSession
+        updateFavorite()
+        if (!account.hasSession) return
+        accountWorker.execute {
+            val state = runCatching { readFavorite(song.id) }.getOrNull()
+            main.post {
+                if (destroyed || token != favoriteGeneration || currentSong?.id != song.id) return@post
+                favoriteState = state; favoriteBusy = false; updateFavorite()
+            }
+        }
+    }
+
+    private fun toggleFavorite() {
+        val song = currentSong ?: return
+        if (!account.hasSession) { Toast.makeText(this, "请先登录汽水音乐", Toast.LENGTH_SHORT).show(); return }
+        if (favoriteBusy) return
+        val old = favoriteState
+        if (old == null) { Toast.makeText(this, "喜欢状态暂时无法获取", Toast.LENGTH_SHORT).show(); refreshFavorite(song); return }
+        val token = ++favoriteGeneration
+        favoriteBusy = true; updateFavorite()
+        accountWorker.execute {
+            val result = runCatching { account.setFavorite(song.id, !old); readFavorite(song.id) }
+            main.post {
+                if (destroyed || token != favoriteGeneration || currentSong?.id != song.id) return@post
+                favoriteBusy = false
+                val state = result.getOrNull()
+                Log.w("SodaFavorite", "write_completed=${result.isSuccess} readback_matches=${state == !old}")
+                if (state == !old) {
+                    favoriteState = state
+                    Toast.makeText(this, if (state == true) "已添加到喜欢" else "已取消喜欢", Toast.LENGTH_SHORT).show()
+                } else {
+                    favoriteState = state ?: old
+                    Toast.makeText(this, "操作未完成，请稍后重试", Toast.LENGTH_SHORT).show()
+                }
+                updateFavorite()
+            }
         }
     }
 
@@ -1457,6 +1729,7 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onDestroy() {
+        AppUpdater.dispose(this)
         destroyed = true; ++generation; ++playbackGeneration; prepared = false
         playbackStartJob?.cancel(); observeJob?.cancel(); closePlayer(); playbackScope.cancel()
         workers.shutdownNow(); accountWorker.shutdownNow(); main.removeCallbacksAndMessages(null)
@@ -1465,14 +1738,20 @@ class MainActivity : FragmentActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (accountResumePending && !destroyed && activeTab in setOf(Tab.FAVORITES, Tab.PLAYLISTS) && !inPlayer && !inSubpage) {
+        if (queueOverlay.visibility == View.VISIBLE) queueAdapter.setPlaying(player?.state?.value?.phase == PlaybackPhase.PLAYING)
+        updateSongListPlayback()
+        AppUpdater.checkAndPrompt(this, lifecycleScope, UPDATE_REPOSITORY, interactive = false)
+        if (accountResumePending && !destroyed && activeTab == Tab.FAVORITES && !inPlayer && !inSubpage) {
             accountResumePending = false
             accountPage(activeTab, accountResumeFocus)
         } else accountResumePending = false
     }
 
     override fun onStop() {
-        if (::contentHost.isInitialized && activeTab in setOf(Tab.FAVORITES, Tab.PLAYLISTS) && !inPlayer && !inSubpage) {
+        AppUpdater.cancelCheck(this)
+        queueAdapter.setPlaying(false)
+        updateSongListPlayback(playing = false)
+        if (::contentHost.isInitialized && activeTab == Tab.FAVORITES && !inPlayer && !inSubpage) {
             accountResumeFocus = contentHost.hasFocus()
             accountResumePending = true
             accountEpoch++

@@ -113,13 +113,44 @@ internal class MusicRowsAdapter(
     override fun areItemsTheSame(a: MusicRow, b: MusicRow) = a.key == b.key
     override fun areContentsTheSame(a: MusicRow, b: MusicRow) = a == b
 }) {
+    private object PlaybackChanged
     private class ShelfHolder(v: View, val title: TextView, val grid: HorizontalGridView) : RecyclerView.ViewHolder(v)
     private var pendingShelfSelection: Pair<String, Int>? = null
-    private class SongHolder(v: View, val target: View, val index: TextView, val cover: ImageView, val name: TextView, val artist: TextView) : RecyclerView.ViewHolder(v)
+    private var currentTrackId: String? = null
+    private var playing = false
+    private class SongHolder(
+        view: View,
+        val target: View,
+        val index: TextView,
+        val cover: ImageView,
+        val name: TextView,
+        val artist: TextView,
+        val bars: PlayingBarsView,
+    ) : RecyclerView.ViewHolder(view)
     private class SearchCardHolder(v: View, val target: View, val cover: ImageView, val name: TextView, val subtitle: TextView) : RecyclerView.ViewHolder(v)
     private class MessageHolder(val label: TextView) : RecyclerView.ViewHolder(label)
     private class EmptyHolder(val label: TextView, val parent: ViewGroup) : RecyclerView.ViewHolder(label)
     private class LoadingHolder(v: View) : RecyclerView.ViewHolder(v)
+
+    fun setPlayback(trackId: String?, playing: Boolean) {
+        val previousId = currentTrackId
+        if (previousId == trackId && this.playing == playing) return
+        currentTrackId = trackId
+        this.playing = playing
+        currentList.forEachIndexed { position, row ->
+            if (row is MusicRow.Song && (row.track.id == previousId || row.track.id == trackId)) {
+                notifyItemChanged(position, PlaybackChanged)
+            }
+        }
+    }
+
+    fun onViewportChanged(list: RecyclerView) {
+        if (!playing || currentTrackId == null) return
+        for (index in 0 until list.childCount) {
+            val holder = list.getChildViewHolder(list.getChildAt(index))
+            if (holder is SongHolder) holder.bars.onViewportChanged()
+        }
+    }
 
     fun prepareShelfSelection(vertical: RecyclerView, position: Int, column: Int) {
         val row = currentList.getOrNull(position) as? MusicRow.Shelf ?: return
@@ -188,8 +219,14 @@ internal class MusicRowsAdapter(
             if (type == 1) line.addView(index, LinearLayout.LayoutParams(c.pt(35), -1))
             line.addView(cover, LinearLayout.LayoutParams(c.pt(48), c.pt(48)))
             line.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
-            return if (type == 1) SongHolder(wrapper, line, index, cover, name, artist)
-                else SearchCardHolder(wrapper, line, cover, name, artist)
+            if (type == 1) {
+                val bars = PlayingBarsView(c)
+                line.addView(bars, LinearLayout.LayoutParams(c.pt(18), c.pt(16)).apply {
+                    marginStart = c.pt(12)
+                })
+                return SongHolder(wrapper, line, index, cover, name, artist, bars)
+            }
+            return SearchCardHolder(wrapper, line, cover, name, artist)
         }
         if (type == 4) return LoadingHolder(LoadingView(c).apply {
             layoutParams = RecyclerView.LayoutParams(-1, (parent.height - parent.paddingTop - parent.paddingBottom).coerceAtLeast(c.pt(160)))
@@ -226,6 +263,7 @@ internal class MusicRowsAdapter(
                 Glide.with(cover).clear(cover); cover.setImageDrawable(null)
                 if (row.track.cover.isNotBlank()) Glide.with(cover).load(row.track.cover).centerCrop().into(cover)
                 target.setOnClickListener { onTrack(row.track) }
+                bindPlayback(this, row.track.id)
             }
             is MusicRow.SearchCard -> (holder as SearchCardHolder).apply {
                 name.text = row.card.title; subtitle.text = row.card.subtitle
@@ -252,8 +290,26 @@ internal class MusicRowsAdapter(
             is MusicRow.Loading -> Unit
         }
     }
+
+    override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int, payloads: MutableList<Any>) {
+        if (holder is SongHolder && payloads.isNotEmpty() && payloads.all { it === PlaybackChanged }) {
+            bindPlayback(holder, (getItem(position) as MusicRow.Song).track.id)
+        } else {
+            onBindViewHolder(holder, position)
+        }
+    }
+
+    private fun bindPlayback(holder: SongHolder, trackId: String) {
+        val current = currentTrackId == trackId
+        holder.name.setTextColor(if (current) ACCENT else TEXT)
+        holder.bars.setPlaybackState(current, playing)
+    }
+
     override fun onViewRecycled(holder: RecyclerView.ViewHolder) {
-        if (holder is SongHolder) Glide.with(holder.cover).clear(holder.cover)
+        if (holder is SongHolder) {
+            holder.bars.setPlaybackState(false, false)
+            Glide.with(holder.cover).clear(holder.cover)
+        }
         if (holder is SearchCardHolder) Glide.with(holder.cover).clear(holder.cover)
         super.onViewRecycled(holder)
     }
