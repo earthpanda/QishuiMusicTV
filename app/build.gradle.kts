@@ -90,6 +90,8 @@ android {
 dependencies {
     implementation("androidx.leanback:leanback:1.2.0")
     implementation("androidx.recyclerview:recyclerview:1.4.0")
+    implementation("com.google.zxing:core:3.5.3")
+    testImplementation("junit:junit:4.13.2")
     implementation("com.github.bumptech.glide:glide:4.16.0")
     debugImplementation(playbackDebug)
     releaseImplementation(playbackRelease)

@@ -101,6 +101,7 @@ internal sealed class MusicRow {
     data class Song(override val key: String, val track: Track, val number: Int) : MusicRow()
     data class SearchCard(override val key: String, val card: MusicCard) : MusicRow()
     data class Message(override val key: String, val message: String, val retry: Boolean = false) : MusicRow()
+    data class Empty(val message: String) : MusicRow() { override val key = "empty" }
     data class Loading(override val key: String = "loading") : MusicRow()
 }
 
@@ -117,6 +118,7 @@ internal class MusicRowsAdapter(
     private class SongHolder(v: View, val target: View, val index: TextView, val cover: ImageView, val name: TextView, val artist: TextView) : RecyclerView.ViewHolder(v)
     private class SearchCardHolder(v: View, val target: View, val cover: ImageView, val name: TextView, val subtitle: TextView) : RecyclerView.ViewHolder(v)
     private class MessageHolder(val label: TextView) : RecyclerView.ViewHolder(label)
+    private class EmptyHolder(val label: TextView, val parent: ViewGroup) : RecyclerView.ViewHolder(label)
     private class LoadingHolder(v: View) : RecyclerView.ViewHolder(v)
 
     fun prepareShelfSelection(vertical: RecyclerView, position: Int, column: Int) {
@@ -144,6 +146,7 @@ internal class MusicRowsAdapter(
         is MusicRow.Song -> 1
         is MusicRow.SearchCard -> 6
         is MusicRow.Message -> 2
+        is MusicRow.Empty -> 7
         is MusicRow.Loading -> 4
     }
     override fun onCreateViewHolder(parent: ViewGroup, type: Int): RecyclerView.ViewHolder {
@@ -191,6 +194,10 @@ internal class MusicRowsAdapter(
         if (type == 4) return LoadingHolder(LoadingView(c).apply {
             layoutParams = RecyclerView.LayoutParams(-1, (parent.height - parent.paddingTop - parent.paddingBottom).coerceAtLeast(c.pt(160)))
         })
+        if (type == 7) return EmptyHolder(c.label("", 16, MUTED).apply {
+            gravity = Gravity.CENTER
+            layoutParams = RecyclerView.LayoutParams(-1, (parent.height - parent.paddingTop - parent.paddingBottom).coerceAtLeast(c.pt(160)))
+        }, parent)
         return MessageHolder(c.label("", 16, MUTED).apply {
             gravity = Gravity.CENTER_VERTICAL; setPadding(c.pt(12), 0, 0, 0); layoutParams = RecyclerView.LayoutParams(-1, c.pt(60))
         })
@@ -232,6 +239,15 @@ internal class MusicRowsAdapter(
             is MusicRow.Message -> (holder as MessageHolder).apply {
                 label.text = if (row.retry) "${row.message}   ·   点击重试" else row.message
                 label.isFocusable = row.retry; label.setOnClickListener(if (row.retry) View.OnClickListener { onRetry() } else null)
+            }
+            is MusicRow.Empty -> (holder as EmptyHolder).apply {
+                label.text = row.message
+                label.post {
+                    if (label.parent === parent) {
+                        val height = (parent.height - parent.paddingTop - parent.paddingBottom).coerceAtLeast(label.context.pt(160))
+                        if (label.layoutParams.height != height) label.layoutParams = label.layoutParams.apply { this.height = height }
+                    }
+                }
             }
             is MusicRow.Loading -> Unit
         }

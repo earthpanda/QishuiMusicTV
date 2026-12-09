@@ -47,10 +47,10 @@ internal class SodaRepository {
     fun chart(id: String): List<Track> {
         val result = request("$base/charts/$id?$params").optJSONObject("chart")
             ?: error("榜单暂时不可用")
-        val ranks = result.optJSONArray("track_ranks") ?: JSONArray()
+        val ranks = result.optJSONArray("track_ranks") ?: error("榜单暂时不可用，请稍后重试")
         return (0 until ranks.length()).mapNotNull { index ->
             ranks.optJSONObject(index)?.optJSONObject("track")?.let(::track)
-        }.also { if (it.isEmpty()) error("榜单暂时没有歌曲") }
+        }
     }
 
     fun chartInfo(chart: Chart): Chart {
@@ -78,24 +78,28 @@ internal class SodaRepository {
         return result.distinctBy { it.id }.also { if (it.isEmpty()) error("暂时没有推荐歌单") }
     }
 
-    fun playlist(playlist: SodaPlaylist): List<Track> {
+    fun playlist(playlist: SodaPlaylist, cookie: String = ""): List<Track> {
         val result = mutableListOf<Track>()
         var cursor = "0"
         val seen = mutableSetOf<String>()
         repeat(10) {
             if (!seen.add(cursor)) return@repeat
-            val response = request("$base/pc/playlist/detail?$params&playlist_id=${encode(playlist.id)}&cursor=${encode(cursor)}&count=50&cnt=50")
-            val items = response.optJSONArray("media_resources") ?: JSONArray()
+            val response = request("$base/pc/playlist/detail?$params&playlist_id=${encode(playlist.id)}&cursor=${encode(cursor)}&count=50&cnt=50", cacheable = cookie.isBlank(), cookie = cookie)
+            val items = response.optJSONArray("media_resources") ?: run {
+                val info = response.optJSONObject("playlist")
+                if (info?.optString("id") == playlist.id && !response.optBoolean("has_more") &&
+                    info.optInt("count_tracks", playlist.count) == 0) JSONArray()
+                else error("歌单内容暂时无法读取，请稍后重试")
+            }
             for (i in 0 until items.length()) {
                 items.optJSONObject(i)?.optJSONObject("entity")?.optJSONObject("track_wrapper")
                     ?.optJSONObject("track")?.let(::track)?.let(result::add)
             }
             val next = response.optString("next_cursor")
             if (!response.optBoolean("has_more") || next.isBlank() || next == cursor) return result.distinctBy { it.id }
-                .also { if (it.isEmpty()) error("歌单暂时没有可用歌曲") }
             cursor = next
         }
-        return result.distinctBy { it.id }.also { if (it.isEmpty()) error("歌单暂时没有可用歌曲") }
+        return result.distinctBy { it.id }
     }
 
     fun modes(): List<Mode> {
@@ -122,18 +126,17 @@ internal class SodaRepository {
             .put("is_did_first_request", true).put("feed_counts", JSONObject().put("mix_session_count", 1))
             .put("feed_preference", preference).put("count", 20)
         val items = request("$base/pc/feed/song-tab?$params", body.toString(), cacheable = false)
-            .optJSONArray("items") ?: JSONArray()
+            .optJSONArray("items") ?: error("歌曲暂时无法读取，请稍后重试")
         return (0 until items.length()).mapNotNull { index ->
             items.optJSONObject(index)?.optJSONObject("entity")?.optJSONObject("track_wrapper")
                 ?.optJSONObject("track")?.let(::track)
-        }.distinctBy { it.id }.also { if (it.isEmpty()) error("暂时没有获取到歌曲") }
+        }.distinctBy { it.id }
     }
 
     fun artistTracks(id: String): List<Track> {
         val response = request("$base/pc/artists/${encode(id)}/tracks?$params&count=30&cursor=0")
-        val items = response.optJSONArray("tracks") ?: JSONArray()
+        val items = response.optJSONArray("tracks") ?: error("歌手歌曲暂时无法读取，请稍后重试")
         return (0 until items.length()).mapNotNull { items.optJSONObject(it)?.let(::track) }
-            .also { if (it.isEmpty()) error("暂时没有获取到歌手歌曲") }
     }
 
     fun search(keyword: String): SodaSearchResults {
@@ -185,7 +188,7 @@ internal class SodaRepository {
         val response = request("$base/pc/albums/${encode(id)}?$params")
         val items = response.optJSONArray("tracks") ?: error("专辑暂时不可用，请稍后重试")
         return (0 until items.length()).mapNotNull { items.optJSONObject(it)?.let(::track) }
-            .distinctBy { it.id }.also { if (it.isEmpty()) error("专辑暂时没有获取到歌曲") }
+            .distinctBy { it.id }
     }
 
     fun stream(song: Track): Stream {
@@ -259,7 +262,7 @@ internal class SodaRepository {
 
     private fun encode(value: String) = URLEncoder.encode(value, "UTF-8")
 
-    private fun request(url: String, body: String? = null, cacheable: Boolean = true): JSONObject {
+    private fun request(url: String, body: String? = null, cacheable: Boolean = true, cookie: String = ""): JSONObject {
         val key = "$url|${body.orEmpty()}"
         val now = System.currentTimeMillis()
         cache[key]?.takeIf { cacheable && now - it.time < 5 * 60_000 }?.let { return it.body }
@@ -268,6 +271,7 @@ internal class SodaRepository {
             connection.connectTimeout = 8_000
             connection.readTimeout = 10_000
             connection.setRequestProperty("User-Agent", "Mozilla/5.0")
+            if (cookie.isNotBlank()) connection.setRequestProperty("Cookie", cookie)
             if (body != null) {
                 connection.requestMethod = "POST"
                 connection.doOutput = true

@@ -1,6 +1,7 @@
 package com.earthpanda.qishuimusictv
 
 import android.graphics.Color
+import android.graphics.Bitmap
 import android.graphics.drawable.GradientDrawable
 import android.content.res.ColorStateList
 import android.content.res.Resources
@@ -49,7 +50,8 @@ import java.util.concurrent.Executors
 
 private enum class Tab(val title: String, val icon: Int) {
     SEARCH("搜索", R.drawable.ic_nav_search), HOME("推荐", R.drawable.ic_nav_home), MOODS("心情与类型", R.drawable.ic_nav_moods),
-    CHARTS("排行榜", R.drawable.ic_nav_charts), NEW("新歌", R.drawable.ic_nav_music), ARTISTS("歌手", R.drawable.ic_nav_artist)
+    CHARTS("排行榜", R.drawable.ic_nav_charts), NEW("新歌", R.drawable.ic_nav_music), ARTISTS("歌手", R.drawable.ic_nav_artist),
+    FAVORITES("我喜欢", R.drawable.ic_nav_favorite), PLAYLISTS("我的歌单", R.drawable.ic_nav_playlist)
 }
 private enum class SearchKind(val title: String) { ALL("综合"), TRACK("歌曲"), ARTIST("歌手"), ALBUM("专辑"), PLAYLIST("歌单") }
 private data class Screen(val title: String, val subtitle: String, val rows: List<MusicRow>, val retry: (() -> Unit)? = null)
@@ -60,6 +62,23 @@ class MainActivity : FragmentActivity() {
     override fun getResources(): Resources = ScreenUnits.adapt(super.getResources())
     private val repo = SodaRepository()
     private val workers = Executors.newFixedThreadPool(3)
+    private val accountWorker = Executors.newSingleThreadExecutor()
+    private val account by lazy { SodaAccount(applicationContext) }
+    private var accountEpoch = 0
+    private var accountProfile: AccountProfile? = null
+    private var accountLists: List<AccountPlaylist>? = null
+    private var qrBitmap: Bitmap? = null
+    private var qrDeadlineElapsedMs = 0L
+    private var qrReadyElapsedMs = 0L
+    private var qrMessage = "正在获取二维码"
+    private var qrTask: Runnable? = null
+    private var qrSequence = 0
+    private var qrScanned = false
+    private var qrNeedsManualRefresh = false
+    private var qrAutoRefreshes = 0
+    private var qrPollFailures = 0
+    private var accountResumePending = false
+    private var accountResumeFocus = false
     private val main = Handler(Looper.getMainLooper())
     private var pendingTabLoad: Runnable? = null
     private var pendingChartLoad: Runnable? = null
@@ -172,9 +191,9 @@ class MainActivity : FragmentActivity() {
         sidebar = object : LinearLayout(this) {
             override fun dispatchKeyEvent(event: KeyEvent): Boolean {
                 if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN &&
-                    tabs[Tab.ARTISTS]?.hasFocus() == true && currentSong == null) return true
+                    tabs[Tab.PLAYLISTS]?.hasFocus() == true && currentSong == null) return true
                 if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount > 0 &&
-                    ((event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN && tabs[Tab.ARTISTS]?.hasFocus() == true) ||
+                    ((event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN && tabs[Tab.PLAYLISTS]?.hasFocus() == true) ||
                         (event.keyCode == KeyEvent.KEYCODE_DPAD_UP && tabs[Tab.SEARCH]?.hasFocus() == true))) return true
                 return super.dispatchKeyEvent(event)
             }
@@ -184,6 +203,11 @@ class MainActivity : FragmentActivity() {
         body.addView(sidebar, LinearLayout.LayoutParams(pt(182), -1))
         sidebar.addView(label("♫  汽水音乐", 19, bold = true), LinearLayout.LayoutParams(-1, pt(48)))
         Tab.entries.forEach { tab ->
+            if (tab == Tab.FAVORITES) {
+                sidebar.addView(label("我的音乐", 12, MUTED).apply {
+                    gravity = Gravity.BOTTOM; setPadding(pt(14), 0, 0, pt(5))
+                }, LinearLayout.LayoutParams(-1, pt(34)))
+            }
             val item = label(tab.title, 16).apply {
                 gravity = Gravity.CENTER_VERTICAL; setPadding(pt(14), 0, pt(10), 0); contentDescription = tab.title
                 val icon = getDrawable(tab.icon)!!.mutate().apply {
@@ -577,6 +601,8 @@ class MainActivity : FragmentActivity() {
     private fun openTab(tab: Tab, focusContent: Boolean = false) {
         cancelPendingTab()
         dismissBackHint()
+        accountEpoch++
+        qrTask?.let(main::removeCallbacks); qrTask = null
         if (!inPlayer && !inSubpage && activeTab != tab) {
             currentGrid?.let { tabPositions[activeTab] = it.selectedPosition.coerceAtLeast(0) }
         }
@@ -584,7 +610,7 @@ class MainActivity : FragmentActivity() {
         updateSidebarFocus()
         refreshTabSelection()
         val cached = tabScreens[tab]
-        if (cached != null && tab != Tab.CHARTS && tab != Tab.SEARCH) {
+        if (cached != null && tab !in setOf(Tab.CHARTS, Tab.SEARCH, Tab.FAVORITES, Tab.PLAYLISTS)) {
             ++generation
             render(cached, focus = focusContent, position = tabPositions[tab] ?: 0)
             return
@@ -597,6 +623,7 @@ class MainActivity : FragmentActivity() {
             Tab.NEW -> chart(repo.charts[1], false)
             Tab.ARTISTS -> artists()
             Tab.SEARCH -> searchPage(focusContent)
+            Tab.FAVORITES, Tab.PLAYLISTS -> accountPage(tab, focusContent)
         }
     }
 
@@ -668,34 +695,208 @@ class MainActivity : FragmentActivity() {
 
     private fun chart(chart: Chart, subpage: Boolean = true) {
         if (subpage) enterSubpage()
-        load(chart.title, "") { repo.chart(chart.id).mapIndexed { i, song -> MusicRow.Song("${chart.id}:${song.id}", song, i + 1) } }
+        load(chart.title, "", "榜单暂时没有歌曲") { repo.chart(chart.id).mapIndexed { i, song -> MusicRow.Song("${chart.id}:${song.id}", song, i + 1) } }
     }
 
     private fun mode(mode: Mode?) {
         enterSubpage()
-        load(mode?.title ?: "随便听听", "汽水音乐 · 听歌模式") {
+        load(mode?.title ?: "随便听听", "汽水音乐 · 听歌模式", "暂时没有歌曲") {
             repo.feed(mode).mapIndexed { i, song -> MusicRow.Song("feed:${song.id}", song, i + 1) }
         }
     }
 
     private fun artist(artist: Artist) {
         enterSubpage()
-        load(artist.name, "歌手 · 汽水音乐") {
+        load(artist.name, "歌手 · 汽水音乐", "暂时没有歌曲") {
             repo.artistTracks(artist.id).mapIndexed { i, song -> MusicRow.Song("artist:${song.id}", song, i + 1) }
         }
     }
 
     private fun playlist(playlist: SodaPlaylist) {
         enterSubpage()
-        load(playlist.title, "汽水歌单") {
-            repo.playlist(playlist).mapIndexed { i, song -> MusicRow.Song("playlist:${song.id}", song, i + 1) }
+        load(playlist.title, "汽水歌单", "歌单暂时没有歌曲") {
+            val session = if (activeTab == Tab.PLAYLISTS || activeTab == Tab.FAVORITES) account.cookieForRequest() else ""
+            repo.playlist(playlist, session).mapIndexed { i, song -> MusicRow.Song("playlist:${song.id}", song, i + 1) }
         }
     }
 
     private fun album(album: SodaAlbum) {
         enterSubpage()
-        load(album.title, "汽水专辑") {
+        load(album.title, "汽水专辑", "专辑暂时没有歌曲") {
             repo.albumTracks(album.id).mapIndexed { i, song -> MusicRow.Song("album:${album.id}:${song.id}", song, i + 1) }
+        }
+    }
+
+    private fun accountPage(tab: Tab, focusContent: Boolean) {
+        val epoch = accountEpoch
+        if (account.hasSession) {
+            clearStage()
+            val loading = FrameLayout(this).apply { addView(LoadingView(this@MainActivity), FrameLayout.LayoutParams(-1, -1)) }
+            contentHost.addView(loading, FrameLayout.LayoutParams(-1, -1))
+            accountWorker.execute {
+                val result = runCatching {
+                    val profile = account.profile()
+                    profile to account.playlists(profile)
+                }
+                main.post {
+                    if (destroyed || epoch != accountEpoch || activeTab != tab) return@post
+                    result.onSuccess { (profile, lists) ->
+                        accountProfile = profile; accountLists = lists
+                        showAccountContent(tab, profile, lists, focusContent)
+                    }.onFailure {
+                        showAccountError(tab, focusContent)
+                    }
+                }
+            }
+        } else showAccountLogin(tab, focusContent, epoch)
+    }
+
+    private fun showAccountError(tab: Tab, focusContent: Boolean) {
+        clearStage()
+        val page = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(pt(40), pt(35), pt(34), 0)
+            addView(label(tab.title, 30, bold = true), LinearLayout.LayoutParams(-1, pt(70)))
+            addView(label("账号内容暂时无法读取，请检查网络或重新登录", 16, MUTED), LinearLayout.LayoutParams(-1, pt(50)))
+        }
+        val retry = label("重试", 16, bold = true).apply { gravity = Gravity.CENTER; tvFocus(); setOnClickListener { accountPage(tab, true) } }
+        val logout = label("重新登录", 16, bold = true).apply { gravity = Gravity.CENTER; tvFocus(); setOnClickListener { resetAccount(tab) } }
+        val actions = LinearLayout(this).apply { addView(retry, LinearLayout.LayoutParams(pt(140), pt(52))); addView(logout, LinearLayout.LayoutParams(pt(160), pt(52)).apply { marginStart = pt(16) }) }
+        page.addView(actions); contentHost.addView(page)
+        if (focusContent) retry.requestFocus()
+    }
+
+    private fun resetAccount(tab: Tab) {
+        ++accountEpoch; qrTask?.let(main::removeCallbacks); qrTask = null
+        accountProfile = null; accountLists = null; qrBitmap = null; qrDeadlineElapsedMs = 0
+        qrScanned = false; qrNeedsManualRefresh = false; qrAutoRefreshes = 0; qrPollFailures = 0
+        accountWorker.execute {
+            account.logout()
+            main.post { if (!destroyed && activeTab == tab) accountPage(tab, true) }
+        }
+    }
+
+    private fun showAccountContent(tab: Tab, profile: AccountProfile, lists: List<AccountPlaylist>, focusContent: Boolean) {
+        if (tab == Tab.FAVORITES) {
+            val liked = lists.firstOrNull { it.type == 1 } ?: lists.singleOrNull { it.title == "我喜欢的音乐" || it.title == "喜欢的音乐" }
+            if (liked == null) {
+                render(Screen("我喜欢", profile.name, listOf(MusicRow.Empty("暂时没有喜欢的歌曲"))), focus = focusContent)
+                return
+            }
+            load("我喜欢", profile.name, "暂时没有喜欢的歌曲") {
+                repo.playlist(SodaPlaylist(liked.id, liked.title, liked.count, liked.cover), account.cookieForRequest())
+                    .mapIndexed { i, song -> MusicRow.Song("liked:${song.id}", song, i + 1) }
+            }
+        } else {
+            val rows = lists.chunked(4).mapIndexed { index, chunk ->
+                MusicRow.Shelf("mine:$index", "", chunk.map { MusicCard.Playlist(SodaPlaylist(it.id, it.title, it.count, it.cover)) })
+            }.ifEmpty { listOf(MusicRow.Empty("还没有歌单")) }
+            render(Screen("我的歌单", "${profile.name} · ${lists.size} 个歌单", rows), focus = focusContent)
+        }
+    }
+
+    private fun showAccountLogin(tab: Tab, focusContent: Boolean, epoch: Int) {
+        clearStage()
+        val page = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(pt(40), pt(29), pt(34), pt(20))
+            addView(label(tab.title, 30, bold = true), LinearLayout.LayoutParams(-1, pt(70)))
+        }
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val qr = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER; setBackgroundColor(Color.WHITE); setPadding(pt(10), pt(10), pt(10), pt(10)) }
+        row.addView(qr, LinearLayout.LayoutParams(pt(240), pt(240)))
+        val info = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_VERTICAL; setPadding(pt(34), 0, 0, 0) }
+        info.addView(label("使用汽水音乐 App 扫码登录", 22, bold = true), LinearLayout.LayoutParams(-1, pt(48)))
+        info.addView(label("请在手机上确认登录", 15, MUTED), LinearLayout.LayoutParams(-1, pt(40)))
+        val status = label(qrMessage, 15, ACCENT)
+        info.addView(status, LinearLayout.LayoutParams(-1, pt(45)))
+        val refresh = label("刷新二维码", 16, bold = true).apply { gravity = Gravity.CENTER; tvFocus() }
+        info.addView(refresh, LinearLayout.LayoutParams(pt(150), pt(50)))
+        row.addView(info, LinearLayout.LayoutParams(0, -2, 1f)); page.addView(row, LinearLayout.LayoutParams(-1, 0, 1f))
+        contentHost.addView(page)
+        fun valid() = !destroyed && epoch == accountEpoch && activeTab == tab
+        fun update() { qr.setImageBitmap(qrBitmap); status.text = qrMessage }
+        lateinit var poll: () -> Unit
+        lateinit var create: (Boolean) -> Unit
+        fun schedule(delay: Long) {
+            qrTask?.let(main::removeCallbacks)
+            val task = Runnable { if (valid()) poll() }; qrTask = task; main.postDelayed(task, delay)
+        }
+        poll = {
+            val sequence = qrSequence
+            accountWorker.execute {
+                val result = runCatching { account.poll() }
+                main.post {
+                    if (!valid() || sequence != qrSequence) return@post
+                    if (account.hasSession) { accountPage(tab, true); return@post }
+                    result.onSuccess { state ->
+                        qrPollFailures = 0
+                        if (state.status == "scanned") qrScanned = true
+                        if (state.status == "waiting" && !qrScanned && SystemClock.elapsedRealtime() - qrReadyElapsedMs >= 30_000) qrAutoRefreshes = 0
+                        if (QrExpiry.shouldRefresh(state.status, qrScanned, SystemClock.elapsedRealtime() >= qrDeadlineElapsedMs)) {
+                            create(true)
+                            return@onSuccess
+                        }
+                        qrMessage = if (qrScanned && state.status in setOf("waiting", "limited")) "已扫码，请在手机上确认" else state.message
+                        update()
+                        when (state.status) {
+                            "success" -> { qrBitmap = null; qrDeadlineElapsedMs = 0; accountPage(tab, true) }
+                            "expired", "verify", "login_error" -> { qrBitmap = null; qrDeadlineElapsedMs = 0; qrNeedsManualRefresh = true; update() }
+                            else -> schedule(if (state.status == "limited") 5_000 else 3_000)
+                        }
+                    }.onFailure {
+                        qrPollFailures++
+                        if (qrPollFailures < 3) {
+                            qrMessage = if (qrScanned) "已扫码，正在重新连接" else "连接暂时中断，正在重试"
+                            update(); schedule(qrPollFailures * 3_000L)
+                        } else {
+                            qrMessage = "登录暂时不可用，请刷新二维码"; qrNeedsManualRefresh = true; update()
+                        }
+                    }
+                }
+            }
+        }
+        create = create@{ automatic ->
+            if (!automatic) { qrAutoRefreshes = 0; qrPollFailures = 0 }
+            if (automatic && qrAutoRefreshes >= 3) {
+                qrMessage = "二维码获取失败，请手动刷新"; qrNeedsManualRefresh = true; qrBitmap = null; update()
+                return@create
+            }
+            if (automatic) qrAutoRefreshes++
+            val sequence = ++qrSequence
+            qrTask?.let(main::removeCallbacks); qrBitmap = null; qrDeadlineElapsedMs = 0; qrScanned = false
+            qrNeedsManualRefresh = false; qrMessage = "正在获取二维码"; update()
+            accountWorker.execute {
+                val result = runCatching {
+                    val ticket = account.createQr()
+                    val matrix = com.google.zxing.MultiFormatWriter().encode(ticket.url, com.google.zxing.BarcodeFormat.QR_CODE, 512, 512)
+                    val bitmap = Bitmap.createBitmap(matrix.width, matrix.height, Bitmap.Config.RGB_565).apply {
+                        val pixels = IntArray(matrix.width * matrix.height) { n -> if (matrix[n % matrix.width, n / matrix.width]) Color.BLACK else Color.WHITE }
+                        setPixels(pixels, 0, matrix.width, 0, 0, matrix.width, matrix.height)
+                    }
+                    ticket.expiresAtElapsedMs to bitmap
+                }
+                main.post {
+                    if (!valid() || sequence != qrSequence) return@post
+                    if (account.hasSession) { accountPage(tab, true); return@post }
+                    result.onSuccess { (deadline, bitmap) ->
+                        qrBitmap = bitmap; qrDeadlineElapsedMs = deadline; qrReadyElapsedMs = SystemClock.elapsedRealtime(); qrMessage = "等待扫码"; update(); schedule(3_000)
+                    }.onFailure {
+                        if (automatic && qrAutoRefreshes < 3) {
+                            qrMessage = "二维码获取失败，正在重试"; update()
+                            val task = Runnable { if (valid() && sequence == qrSequence) create(true) }
+                            qrTask = task; main.postDelayed(task, 3_000L * qrAutoRefreshes)
+                        } else {
+                            qrMessage = "二维码获取失败，请刷新重试"; qrNeedsManualRefresh = true; update()
+                        }
+                    }
+                }
+            }
+        }
+        refresh.setOnClickListener { create(false) }
+        if (focusContent) refresh.requestFocus()
+        when {
+            qrNeedsManualRefresh -> update()
+            qrBitmap != null -> { update(); schedule(0) }
+            else -> create(false)
         }
     }
 
@@ -772,7 +973,7 @@ class MainActivity : FragmentActivity() {
             main.post {
                 if (destroyed || token != generation || activeTab != Tab.CHARTS || !rankingPage) return@post
                 val rows = result.fold(
-                    { songs -> songs.mapIndexed { i, song -> MusicRow.Song("${chart.id}:${song.id}", song, i + 1) }.also { chartRows[chart.id] = it } },
+                    { songs -> songs.mapIndexed { i, song -> MusicRow.Song("${chart.id}:${song.id}", song, i + 1) }.also { if (it.isNotEmpty()) chartRows[chart.id] = it }.ifEmpty { listOf(MusicRow.Empty("榜单暂时没有歌曲")) } },
                     { listOf(MusicRow.Message("error", it.message ?: "榜单暂时不可用，请稍后重试", true)) },
                 )
                 screen = Screen("排行榜", "", rows)
@@ -781,7 +982,7 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    private fun load(title: String, subtitle: String, block: () -> List<MusicRow>) {
+    private fun load(title: String, subtitle: String, emptyMessage: String = "暂时没有内容", block: () -> List<MusicRow>) {
         val token = ++generation
         val tabForResult = activeTab.takeIf { !inSubpage }
         val focusResult = stage.hasFocus()
@@ -791,7 +992,7 @@ class MainActivity : FragmentActivity() {
             main.post {
                 if (destroyed || token != generation) return@post
                 val rows = result.getOrElse { listOf(MusicRow.Message("error", it.message ?: "暂时无法加载，请稍后重试", true)) }
-                val value = Screen(title, subtitle, rows.ifEmpty { listOf(MusicRow.Message("empty", "暂时没有内容")) }) { load(title, subtitle, block) }
+                val value = Screen(title, subtitle, rows.ifEmpty { listOf(MusicRow.Empty(emptyMessage)) }) { load(title, subtitle, emptyMessage, block) }
                 if (tabForResult != null && result.isSuccess && rows.isNotEmpty() && rows.any { it !is MusicRow.Message }) tabScreens[tabForResult] = value
                 render(value, focus = focusResult && !inPlayer && stage.hasFocus())
             }
@@ -802,7 +1003,15 @@ class MainActivity : FragmentActivity() {
         screen = value
         clearStage()
         val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pt(40), pt(29), pt(34), pt(20)); clipChildren = true; clipToPadding = true }
-        page.addView(label(value.title, 30, bold = true), LinearLayout.LayoutParams(-1, pt(42)))
+        if (activeTab in setOf(Tab.FAVORITES, Tab.PLAYLISTS) && !inSubpage && account.hasSession) {
+            val heading = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+            heading.addView(label(value.title, 30, bold = true), LinearLayout.LayoutParams(0, pt(42), 1f))
+            val logout = label("退出登录", 14, bold = true).apply {
+                gravity = Gravity.CENTER; tvFocus(nav = true); setOnClickListener { resetAccount(activeTab) }
+            }
+            heading.addView(logout, LinearLayout.LayoutParams(pt(100), pt(42)))
+            page.addView(heading, LinearLayout.LayoutParams(-1, pt(42)))
+        } else page.addView(label(value.title, 30, bold = true), LinearLayout.LayoutParams(-1, pt(42)))
         if (value.subtitle.isNotBlank()) page.addView(label(value.subtitle, 14, MUTED), LinearLayout.LayoutParams(-1, pt(46)))
         val grid = VerticalGridView(this).apply {
             setNumColumns(1)
@@ -831,6 +1040,7 @@ class MainActivity : FragmentActivity() {
             if (position > 0) grid.setSelectedPosition(position.coerceAtMost(value.rows.lastIndex.coerceAtLeast(0)))
             if (focus && value.rows.any { row -> when (row) {
                     is MusicRow.Loading -> false
+                    is MusicRow.Empty -> false
                     is MusicRow.Message -> row.retry
                     else -> true
                 } }) grid.requestFocus()
@@ -902,7 +1112,7 @@ class MainActivity : FragmentActivity() {
                 }
                 if (searchKind == SearchKind.ALL || searchKind == SearchKind.ALBUM) section("专辑", result.albums.map { MusicRow.SearchCard("search:album:${it.id}", MusicCard.Album(it)) })
                 if (searchKind == SearchKind.ALL || searchKind == SearchKind.PLAYLIST) section("歌单", result.playlists.map { MusicRow.SearchCard("search:playlist:${it.id}", MusicCard.Playlist(it)) })
-            }.ifEmpty { listOf(MusicRow.Message("empty", "没有找到相关内容")) }
+            }.ifEmpty { listOf(MusicRow.Empty("没有找到相关内容")) }
             searchRows = rows
             screen = Screen("搜索结果", searchKeyword, rows)
             adapter.submitList(rows) {
@@ -1249,11 +1459,25 @@ class MainActivity : FragmentActivity() {
     override fun onDestroy() {
         destroyed = true; ++generation; ++playbackGeneration; prepared = false
         playbackStartJob?.cancel(); observeJob?.cancel(); closePlayer(); playbackScope.cancel()
-        workers.shutdownNow(); main.removeCallbacksAndMessages(null)
+        workers.shutdownNow(); accountWorker.shutdownNow(); main.removeCallbacksAndMessages(null)
         super.onDestroy()
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (accountResumePending && !destroyed && activeTab in setOf(Tab.FAVORITES, Tab.PLAYLISTS) && !inPlayer && !inSubpage) {
+            accountResumePending = false
+            accountPage(activeTab, accountResumeFocus)
+        } else accountResumePending = false
+    }
+
     override fun onStop() {
+        if (::contentHost.isInitialized && activeTab in setOf(Tab.FAVORITES, Tab.PLAYLISTS) && !inPlayer && !inSubpage) {
+            accountResumeFocus = contentHost.hasFocus()
+            accountResumePending = true
+            accountEpoch++
+            qrTask?.let(main::removeCallbacks); qrTask = null
+        }
         cancelSeekPreview()
         dismissBackHint()
         dismissDetailsGuide()
