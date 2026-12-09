@@ -110,7 +110,6 @@ class MainActivity : FragmentActivity() {
     private lateinit var queueList: VerticalGridView
     private lateinit var queueTitle: TextView
     private lateinit var queueEmpty: TextView
-    private lateinit var queueClose: TextView
     private lateinit var queueUnderlyingRoot: ViewGroup
     private lateinit var queueAdapter: PlaybackQueueAdapter
     private var queueFocusOrigin: WeakReference<View>? = null
@@ -120,10 +119,12 @@ class MainActivity : FragmentActivity() {
     private var lastFocusedControl: View? = null
     private var contentDownTime: Long? = null
     private var footerRightDownTime: Long? = null
+    private var searchRightDownTime: Long? = null
     private lateinit var footerElapsed: TextView
     private lateinit var footerDuration: TextView
     private val tabs = mutableMapOf<Tab, TextView>()
     private val updateButtonId = View.generateViewId()
+    private val searchInputId = View.generateViewId()
     private var activeTab = Tab.HOME
     private var generation = 0
     private var playbackGeneration = 0
@@ -135,7 +136,6 @@ class MainActivity : FragmentActivity() {
     private val tabPositions = mutableMapOf<Tab, Int>()
     private val chartRows = mutableMapOf<String, List<MusicRow>>()
     private var searchKeyword = ""
-    private var searchRows: List<MusicRow> = emptyList()
     private var searchResults: SodaSearchResults? = null
     private var searchKind = SearchKind.ALL
     private var currentGrid: VerticalGridView? = null
@@ -240,7 +240,8 @@ class MainActivity : FragmentActivity() {
                     }
                     cancelPendingTab()
                     if (tab == Tab.HOME && activeTab == Tab.HOME) mode(null)
-                    else openTab(tab, focusContent = tab == Tab.SETTINGS)
+                    else if (tab == Tab.SEARCH) focusSearchInput()
+                    else openTab(tab, focusContent = tab == Tab.SETTINGS || (tab == Tab.FAVORITES && !account.hasSession))
                 }
                 if (tab == Tab.SETTINGS) nextFocusRightId = updateButtonId
                 val focusStyle = onFocusChangeListener
@@ -294,7 +295,6 @@ class MainActivity : FragmentActivity() {
         }
         nowPlaying = LinearLayout(this).apply {
             id = View.generateViewId(); orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
             setPadding(pt(16), 0, pt(16), 0)
             setOnClickListener { if (currentSong != null) showPlayer() }
             setOnFocusChangeListener { _, _ -> styleNowPlaying() }
@@ -302,7 +302,10 @@ class MainActivity : FragmentActivity() {
         footerCover = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP; background = shape(SURFACE); clipToOutline = true }
         nowPlaying.addView(footerCover, LinearLayout.LayoutParams(pt(44), pt(44)))
         val songText = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_VERTICAL; setPadding(pt(10), 0, 0, 0) }
-        footerTitle = label("还没有播放", 13, TEXT, true).apply { maxLines = 1 }
+        footerTitle = label("还没有播放", 13, TEXT, true).apply {
+            maxLines = 1
+            gravity = Gravity.CENTER_VERTICAL
+        }
         footerArtist = label("", 11, MUTED).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }
         footerFavorite = ImageView(this).apply {
             id = View.generateViewId()
@@ -317,23 +320,26 @@ class MainActivity : FragmentActivity() {
                 updateFavorite()
             }
         }
-        val titleRow = LinearLayout(this).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            addView(footerTitle, LinearLayout.LayoutParams(-2, -2))
-            addView(footerFavorite, LinearLayout.LayoutParams(pt(34), pt(28)).apply { marginStart = pt(4) })
-        }
-        songText.addView(titleRow, LinearLayout.LayoutParams(-2, -2))
-        songText.addView(footerArtist, LinearLayout.LayoutParams(-2, -2).apply { topMargin = pt(2) })
+        songText.addView(footerTitle, LinearLayout.LayoutParams(-2, pt(28)))
+        songText.addView(footerArtist, LinearLayout.LayoutParams(-2, pt(16)))
         nowPlaying.addView(songText, LinearLayout.LayoutParams(-2, -2))
         nowPlaying.marqueeOnFocus(footerTitle)
+        val songGroup = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(nowPlaying, LinearLayout.LayoutParams(-2, pt(64)))
+            addView(footerFavorite, LinearLayout.LayoutParams(pt(34), pt(28)).apply {
+                marginStart = pt(4)
+                topMargin = pt(10)
+            })
+        }
         val nowPlayingArea = FrameLayout(this).apply {
             setPadding(0, 0, pt(32), 0)
-            addView(nowPlaying, FrameLayout.LayoutParams(-2, pt(64), Gravity.START or Gravity.CENTER_VERTICAL))
+            addView(songGroup, FrameLayout.LayoutParams(-2, pt(64), Gravity.START or Gravity.CENTER_VERTICAL))
             addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
                 val textWidth = view.width - view.paddingRight - pt(44 + 16 + 16 + 10)
                 val titleWidth = (textWidth - pt(38)).coerceAtLeast(0)
                 if (footerTitle.maxWidth != titleWidth) footerTitle.maxWidth = titleWidth
-                if (footerArtist.maxWidth != textWidth.coerceAtLeast(0)) footerArtist.maxWidth = textWidth.coerceAtLeast(0)
+                if (footerArtist.maxWidth != titleWidth) footerArtist.maxWidth = titleWidth
             }
         }
         footer.addView(nowPlayingArea, LinearLayout.LayoutParams(0, pt(64), 1f))
@@ -406,16 +412,10 @@ class MainActivity : FragmentActivity() {
             setBackgroundColor(Color.rgb(20, 21, 23)); isClickable = true
             elevation = pt(16).toFloat(); clipChildren = false; clipToPadding = false
         }
-        val queueHeader = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        queueTitle = label("播放队列", 20, bold = true)
-        queueHeader.addView(queueTitle, LinearLayout.LayoutParams(0, pt(48), 1f))
-        queueClose = label("×", 28, MUTED).apply {
-            gravity = Gravity.CENTER; tvFocus(nav = true); contentDescription = "关闭播放队列"
-            isFocusableInTouchMode = true
-            setOnClickListener { hideQueue() }
+        queueTitle = label("播放队列", 20, bold = true).apply {
+            gravity = Gravity.CENTER_VERTICAL
         }
-        queueHeader.addView(queueClose, LinearLayout.LayoutParams(pt(44), pt(44)))
-        queuePanel.addView(queueHeader)
+        queuePanel.addView(queueTitle, LinearLayout.LayoutParams(-1, pt(48)))
         queuePanel.addView(View(this).apply { setBackgroundColor(Color.rgb(48, 48, 48)) }, LinearLayout.LayoutParams(-1, pt(1).coerceAtLeast(1)))
         val queueContent = FrameLayout(this)
         queueList = VerticalGridView(this).apply {
@@ -436,7 +436,11 @@ class MainActivity : FragmentActivity() {
             }
         })
         queueContent.addView(queueList, FrameLayout.LayoutParams(-1, -1))
-        queueEmpty = label("播放队列为空", 15, MUTED).apply { gravity = Gravity.CENTER; visibility = View.GONE }
+        queueEmpty = label("播放队列为空", 15, MUTED).apply {
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            isFocusableInTouchMode = true
+        }
         queueContent.addView(queueEmpty, FrameLayout.LayoutParams(-1, -1))
         queuePanel.addView(queueContent, LinearLayout.LayoutParams(-1, 0, 1f))
         queueOverlay.addView(queuePanel, FrameLayout.LayoutParams(pt(360), -1, Gravity.END))
@@ -569,7 +573,26 @@ class MainActivity : FragmentActivity() {
             }
             return true
         }
+        if (event.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
+            if (searchRightDownTime == event.downTime) {
+                if (event.action == KeyEvent.ACTION_UP) searchRightDownTime = null
+                return true
+            }
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 &&
+                tabs[Tab.SEARCH]?.isFocused == true && !inSubpage && !inPlayer
+            ) {
+                searchRightDownTime = event.downTime
+                focusSearchInput()
+                return true
+            }
+        }
         return super.dispatchKeyEvent(event)
+    }
+
+    private fun focusSearchInput() {
+        cancelPendingTab()
+        if (activeTab != Tab.SEARCH) openTab(Tab.SEARCH)
+        contentHost.findViewById<EditText>(searchInputId)?.requestFocus()
     }
 
     private fun showQueue() {
@@ -586,7 +609,7 @@ class MainActivity : FragmentActivity() {
         refreshQueue()
         queueOverlay.post {
             if (queueOverlay.visibility == View.VISIBLE) {
-                if (queue.isEmpty()) queueClose.requestFocus() else if (!queueList.requestFocus()) queueClose.requestFocus()
+                if (queue.isEmpty()) queueEmpty.requestFocus() else queueList.requestFocus()
             }
         }
     }
@@ -995,7 +1018,12 @@ class MainActivity : FragmentActivity() {
         }
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         val qr = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER; setBackgroundColor(Color.WHITE); setPadding(pt(10), pt(10), pt(10), pt(10)) }
-        row.addView(qr, LinearLayout.LayoutParams(pt(240), pt(240)))
+        val qrLoading = LoadingView(this).apply { visibility = View.GONE }
+        val qrSlot = FrameLayout(this).apply {
+            addView(qr, FrameLayout.LayoutParams(-1, -1))
+            addView(qrLoading, FrameLayout.LayoutParams(-1, -1))
+        }
+        row.addView(qrSlot, LinearLayout.LayoutParams(pt(240), pt(240)))
         val info = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_VERTICAL; setPadding(pt(34), 0, 0, 0) }
         info.addView(label("使用汽水音乐 App 扫码登录", 22, bold = true), LinearLayout.LayoutParams(-1, pt(48)))
         info.addView(label("请在手机上确认登录", 15, MUTED), LinearLayout.LayoutParams(-1, pt(40)))
@@ -1005,8 +1033,14 @@ class MainActivity : FragmentActivity() {
         info.addView(refresh, LinearLayout.LayoutParams(pt(150), pt(50)))
         row.addView(info, LinearLayout.LayoutParams(0, -2, 1f)); page.addView(row, LinearLayout.LayoutParams(-1, 0, 1f))
         contentHost.addView(page)
+        var refreshing = false
         fun valid() = !destroyed && epoch == accountEpoch && activeTab == tab
-        fun update() { qr.setImageBitmap(qrBitmap); status.text = qrMessage }
+        fun update() {
+            qr.setImageBitmap(qrBitmap)
+            qr.visibility = if (refreshing) View.INVISIBLE else View.VISIBLE
+            qrLoading.visibility = if (refreshing) View.VISIBLE else View.GONE
+            status.text = qrMessage
+        }
         lateinit var poll: () -> Unit
         lateinit var create: (Boolean) -> Unit
         fun schedule(delay: Long) {
@@ -1050,12 +1084,14 @@ class MainActivity : FragmentActivity() {
         create = create@{ automatic ->
             if (!automatic) { qrAutoRefreshes = 0; qrPollFailures = 0 }
             if (automatic && qrAutoRefreshes >= 3) {
+                refreshing = false
                 qrMessage = "二维码获取失败，请手动刷新"; qrNeedsManualRefresh = true; qrBitmap = null; update()
                 return@create
             }
             if (automatic) qrAutoRefreshes++
             val sequence = ++qrSequence
             qrTask?.let(main::removeCallbacks); qrBitmap = null; qrDeadlineElapsedMs = 0; qrScanned = false
+            refreshing = true
             qrNeedsManualRefresh = false; qrMessage = "正在获取二维码"; update()
             accountWorker.execute {
                 val result = runCatching {
@@ -1071,6 +1107,7 @@ class MainActivity : FragmentActivity() {
                     if (!valid() || sequence != qrSequence) return@post
                     if (account.hasSession) { accountPage(tab, true); return@post }
                     result.onSuccess { (deadline, bitmap) ->
+                        refreshing = false
                         qrBitmap = bitmap; qrDeadlineElapsedMs = deadline; qrReadyElapsedMs = SystemClock.elapsedRealtime(); qrMessage = "等待扫码"; update(); schedule(3_000)
                     }.onFailure {
                         if (automatic && qrAutoRefreshes < 3) {
@@ -1078,14 +1115,22 @@ class MainActivity : FragmentActivity() {
                             val task = Runnable { if (valid() && sequence == qrSequence) create(true) }
                             qrTask = task; main.postDelayed(task, 3_000L * qrAutoRefreshes)
                         } else {
+                            refreshing = false
                             qrMessage = "二维码获取失败，请刷新重试"; qrNeedsManualRefresh = true; update()
                         }
                     }
                 }
             }
         }
-        refresh.setOnClickListener { create(false) }
-        if (focusContent) refresh.requestFocus()
+        fun focusRefreshButton() {
+            if (refresh.isInTouchMode) refresh.isFocusableInTouchMode = true
+            refresh.requestFocus()
+        }
+        refresh.setOnClickListener {
+            focusRefreshButton()
+            if (!refreshing) create(false)
+        }
+        if (focusContent) focusRefreshButton()
         when {
             qrNeedsManualRefresh -> update()
             qrBitmap != null -> { update(); schedule(0) }
@@ -1250,20 +1295,32 @@ class MainActivity : FragmentActivity() {
     private fun searchPage(focusResults: Boolean = false) {
         ++generation; inPlayer = false; screen = null; clearStage()
         val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pt(40), pt(29), pt(34), pt(20)) }
-        val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
         val input = EditText(this).apply {
-            id = View.generateViewId()
+            id = searchInputId
             hint = "搜索歌曲、歌手、专辑或歌单"; setSingleLine(true); setTextColor(TEXT); setHintTextColor(MUTED)
             setTextPtSize(18f); setPadding(pt(16), 0, pt(16), 0); background = shape(SURFACE)
             inputType = InputType.TYPE_CLASS_TEXT; imeOptions = EditorInfo.IME_ACTION_SEARCH
             setText(searchKeyword)
+            setOnFocusChangeListener { _, focused ->
+                background = if (focused) shape(Color.rgb(52, 66, 77), ACCENT) else shape(SURFACE)
+            }
         }
         bar.addView(input, LinearLayout.LayoutParams(0, pt(52), 1f))
-        val button = label("搜索", 16, bold = true).apply { gravity = Gravity.CENTER; tvFocus() }
-        bar.addView(button, LinearLayout.LayoutParams(pt(100), pt(52)).apply { leftMargin = pt(12) })
-        page.addView(bar, LinearLayout.LayoutParams(-1, pt(56)))
-        val title = label(if (searchKeyword.isBlank()) "搜索" else "搜索  $searchKeyword", 26, bold = true)
-        page.addView(title, LinearLayout.LayoutParams(-1, pt(56)).apply { topMargin = pt(18) })
+        val button = ImageView(this).apply {
+            id = View.generateViewId()
+            contentDescription = "搜索"
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setPadding(pt(23), pt(15), pt(23), pt(15))
+            setImageResource(R.drawable.ic_nav_search)
+            imageTintList = ColorStateList.valueOf(TEXT)
+            tvFocus(scale = 1f)
+        }
+        bar.addView(button, LinearLayout.LayoutParams(pt(68), pt(52)).apply { marginStart = pt(12) })
+        page.addView(bar, LinearLayout.LayoutParams(-1, pt(56)).apply { bottomMargin = pt(18) })
         val tabGrid = HorizontalGridView(this).apply {
             id = View.generateViewId(); setNumRows(1); setHorizontalSpacing(pt(10)); itemAnimator = null
             clipChildren = false; clipToPadding = false
@@ -1279,6 +1336,8 @@ class MainActivity : FragmentActivity() {
         attachMusicGrid(grid, adapter)
         page.addView(grid, LinearLayout.LayoutParams(-1, 0, 1f)); contentHost.addView(page)
         button.nextFocusDownId = tabGrid.id
+        button.nextFocusLeftId = input.id
+        input.nextFocusRightId = button.id
         input.nextFocusDownId = tabGrid.id
         grid.nextFocusUpId = tabGrid.id
         lateinit var tabAdapter: ChartTabsAdapter
@@ -1303,8 +1362,7 @@ class MainActivity : FragmentActivity() {
                 }
                 if (searchKind == SearchKind.ALL || searchKind == SearchKind.ALBUM) section("专辑", result.albums.map { MusicRow.SearchCard("search:album:${it.id}", MusicCard.Album(it)) })
                 if (searchKind == SearchKind.ALL || searchKind == SearchKind.PLAYLIST) section("歌单", result.playlists.map { MusicRow.SearchCard("search:playlist:${it.id}", MusicCard.Playlist(it)) })
-            }.ifEmpty { listOf(MusicRow.Empty("没有找到相关内容")) }
-            searchRows = rows
+            }.ifEmpty { listOf(MusicRow.Empty("暂无内容")) }
             screen = Screen("搜索结果", searchKeyword, rows)
             adapter.submitList(rows) {
                 if (restore && rows.any { it is MusicRow.Song || it is MusicRow.SearchCard }) {
@@ -1338,12 +1396,14 @@ class MainActivity : FragmentActivity() {
         searchTabs = tabGrid
         tabGrid.setSelectedPosition(searchKind.ordinal)
         if (searchResults != null) displayResults(restore = focusResults)
-        else if (focusResults) input.requestFocus()
+        else {
+            adapter.submitList(listOf(MusicRow.Empty("暂无内容")))
+            if (focusResults) input.requestFocus()
+        }
         submitSearch = submit@{
             val keyword = input.text.toString().trim(); if (keyword.isEmpty()) return@submit
-            searchKeyword = keyword; searchRows = emptyList(); searchResults = null
+            searchKeyword = keyword; searchResults = null
             searchKind = SearchKind.ALL; tabAdapter.select(searchKind.ordinal); tabGrid.setSelectedPosition(searchKind.ordinal)
-            title.text = "搜索  $keyword"
             (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager).hideSoftInputFromWindow(input.windowToken, 0)
             button.requestFocus()
             val token = ++generation
