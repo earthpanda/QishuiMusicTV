@@ -41,6 +41,7 @@ import com.ai.playback.NetworkRedirectResolver
 import com.ai.playback.NetworkRedirectResult
 import com.ai.playback.PlaybackOptions
 import com.ai.playback.PlaybackPhase
+import com.ai.playback.PlaybackSnapshot
 import com.ai.playback.SeekMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
@@ -48,7 +49,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.withTimeoutOrNull
 import java.lang.ref.WeakReference
 import java.util.concurrent.Executors
 
@@ -151,7 +155,6 @@ class MainActivity : FragmentActivity() {
     private var queue: List<Track> = emptyList()
     private var player: AndroidPlayer? = null
     private val playbackScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private var observeJob: Job? = null
     private var playbackStartJob: Job? = null
     private var prepared = false
     private var playbackLoading = false
@@ -1496,7 +1499,6 @@ class MainActivity : FragmentActivity() {
         refreshFavorite(song)
         val token = ++playbackGeneration
         playbackStartJob?.cancel(); playbackStartJob = null
-        observeJob?.cancel(); observeJob = null
         closePlayer()
         if (queueOverlay.visibility == View.VISIBLE) refreshQueue()
         footerTitle.text = song.title; footerArtist.text = song.artistName
@@ -1505,77 +1507,137 @@ class MainActivity : FragmentActivity() {
         if (song.cover.isNotBlank()) Glide.with(footerCover).load(song.cover).centerCrop().into(footerCover)
         playerDetails.setSong(song)
         if (!fromQueue && !inPlayer) showPlayer() else updatePlayer()
-        workers.execute {
-            val result = runCatching { repo.stream(song) }
-            main.post {
-                if (destroyed || token != playbackGeneration) return@post
-                lyricsLoading = false
-                result.onFailure { playbackLoading = false; note = it.message ?: "暂时无法播放"; updatePlayer() }
-                result.onSuccess { stream ->
-                    lyricOffsetMs = stream.lyricOffsetMs
-                    val allLyrics = parseLyrics(stream.lyrics)
-                    val offset = stream.lyricOffsetMs
-                    lyrics = if (offset != null && stream.preview == true && stream.durationMs != null) {
-                        val first = allLyrics.indexOfLast { it.atMs <= offset }.coerceAtLeast(0)
-                        allLyrics.drop(first).takeWhile { it.atMs < offset + stream.durationMs }
-                    } else allLyrics
-                    playerDetails.setLyrics(lyrics.map { it.text })
-                    note = when (stream.preview) { true -> if (offset == null) "试听 · 歌词时间待确认" else "试听"; false -> "汽水音乐"; null -> "播放时长待确认" }
-                    startStream(stream.url, token); updatePlayer()
-                }
-            }
-        }
+        playbackStartJob = playbackScope.launch { startStream(song, token) }
     }
 
-    private fun startStream(url: String, token: Int) {
-        playbackStartJob = playbackScope.launch {
-            try {
-                val resolved = NetworkRedirectResolver.resolve(url)
-                if (destroyed || token != playbackGeneration) return@launch
-                if (resolved is NetworkRedirectResult.Failed) {
-                    Log.w("MusicPlayback", "Stream resolution failed: ${resolved.reason}, status=${resolved.httpStatus}")
-                    playbackLoading = false; note = "暂时无法获取可播放的音频"; updatePlayer()
-                    return@launch
-                }
-                val created = AndroidPlayer.create(this@MainActivity, videoEnabled = false)
-                if (destroyed || token != playbackGeneration) { created.close(); return@launch }
-                player = created
-                observeJob = launch {
-                    var endScheduled = false
-                    created.state.collect { state ->
-                        if (token != playbackGeneration) return@collect
-                        prepared = state.phase in setOf(PlaybackPhase.PLAYING, PlaybackPhase.PAUSED, PlaybackPhase.BUFFERING)
-                        playbackLoading = state.phase in setOf(PlaybackPhase.IDLE, PlaybackPhase.PREPARING, PlaybackPhase.BUFFERING)
-                        if (state.phase == PlaybackPhase.FAILED) {
-                            Log.w("MusicPlayback", "Playback failed: ${state.failure}")
-                            note = "播放失败，请稍后重试"
-                        }
-                        updatePlayer()
-                        if (state.phase == PlaybackPhase.ENDED && !endScheduled) {
-                            endScheduled = true
-                            main.post {
-                                if (!destroyed && token == playbackGeneration && player === created && created.state.value.phase == PlaybackPhase.ENDED) {
-                                    val current = currentSong ?: return@post
-                                    val index = queue.indexOfFirst { it.id == current.id }
-                                    val next = if (index >= 0 && queue.isNotEmpty()) queue[(index + 1) % queue.size] else current
-                                    play(next, fromQueue = true)
-                                }
-                            }
-                        }
-                    }
-                }
-                val result = created.loadNetwork((resolved as NetworkRedirectResult.Resolved).uri, PlaybackOptions(playWhenReady = true))
-                if (result is CommandResult.Rejected) {
-                    Log.w("MusicPlayback", "Load rejected: ${result.failure}")
-                    playbackLoading = false; note = "播放失败，请稍后重试"; updatePlayer()
-                }
+    private suspend fun startStream(song: Track, token: Int) {
+        val attempted = mutableSetOf<String>()
+        var previousStream: Stream? = null
+        var position = 0L
+        var playWhenReady = true
+        for ((sourceIndex, origin) in repo.streamBases.withIndex()) {
+            val stream = try {
+                runInterruptible(Dispatchers.IO) { repo.stream(song, origin) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                Log.w("MusicPlayback", "Unable to start playback", error)
-                closePlayer()
-                if (token == playbackGeneration) { prepared = false; playbackLoading = false; note = "播放失败，请稍后重试"; updatePlayer() }
+                Log.w("MusicPlayback", "Playback info source=$sourceIndex failed: ${error.javaClass.simpleName}")
+                continue
             }
+            if (destroyed || token != playbackGeneration) return
+            if (previousStream != null && stream != previousStream) {
+                val sameTimeline = stream.preview != null && stream.preview == previousStream.preview &&
+                    stream.lyricOffsetMs != null && stream.lyricOffsetMs == previousStream.lyricOffsetMs &&
+                    stream.durationMs != null && previousStream.durationMs != null &&
+                    kotlin.math.abs(stream.durationMs - previousStream.durationMs) <= 500L
+                if (!sameTimeline) position = 0L
+            }
+            previousStream = stream
+            showStreamLyrics(stream)
+            for ((urlIndex, url) in stream.urls.withIndex()) {
+                if (!attempted.add(url)) continue
+                prepared = false
+                playbackLoading = true
+                updatePlayer()
+                val ended = try {
+                    tryPlayback(url, sourceIndex, urlIndex, position, playWhenReady) { state ->
+                        if (state.phase == PlaybackPhase.PLAYING || state.phase == PlaybackPhase.PAUSED) {
+                            position = state.positionMs
+                            playWhenReady = state.phase == PlaybackPhase.PLAYING
+                        }
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    Log.w("MusicPlayback", "Playback attempt failed: ${error.javaClass.simpleName}")
+                    false
+                }
+                if (ended) {
+                    main.post {
+                        if (!destroyed && token == playbackGeneration) {
+                            val index = queue.indexOfFirst { it.id == song.id }
+                            val next = if (index >= 0) queue[(index + 1) % queue.size] else song
+                            play(next, fromQueue = true)
+                        }
+                    }
+                    return
+                }
+            }
+        }
+        lyricsLoading = false
+        prepared = false
+        playbackLoading = false
+        note = if (attempted.isEmpty()) "暂时无法获取可播放的音频" else "播放失败，请稍后重试"
+        updatePlayer()
+    }
+
+    private fun showStreamLyrics(stream: Stream) {
+        lyricsLoading = false
+        val offset = stream.lyricOffsetMs
+        lyricOffsetMs = offset
+        val allLyrics = parseLyrics(stream.lyrics)
+        lyrics = if (offset != null && stream.preview == true && stream.durationMs != null) {
+            val first = allLyrics.indexOfLast { it.atMs <= offset }.coerceAtLeast(0)
+            allLyrics.drop(first).takeWhile { it.atMs < offset + stream.durationMs }
+        } else allLyrics
+        playerDetails.setLyrics(lyrics.map { it.text })
+        note = when (stream.preview) {
+            true -> if (offset == null) "试听 · 歌词时间待确认" else "试听"
+            false -> "汽水音乐"
+            null -> "播放时长待确认"
+        }
+    }
+
+    private suspend fun tryPlayback(
+        url: String,
+        sourceIndex: Int,
+        urlIndex: Int,
+        position: Long,
+        playWhenReady: Boolean,
+        onState: (PlaybackSnapshot) -> Unit,
+    ): Boolean {
+        val resolved = withTimeoutOrNull(6_000L) { NetworkRedirectResolver.resolve(url) }
+        if (resolved !is NetworkRedirectResult.Resolved) {
+            val failure = resolved as? NetworkRedirectResult.Failed
+            Log.w("MusicPlayback", "Media source=$sourceIndex candidate=$urlIndex unavailable: ${failure?.reason ?: "timeout"}, status=${failure?.httpStatus}")
+            return false
+        }
+        val created = AndroidPlayer.create(this, videoEnabled = false)
+        player = created
+        fun update(state: PlaybackSnapshot) {
+            prepared = state.phase in setOf(PlaybackPhase.PLAYING, PlaybackPhase.PAUSED, PlaybackPhase.BUFFERING)
+            playbackLoading = state.phase in setOf(PlaybackPhase.IDLE, PlaybackPhase.PREPARING, PlaybackPhase.BUFFERING)
+            onState(state)
+            updatePlayer()
+        }
+        try {
+            val options = PlaybackOptions(startPositionMs = position, playWhenReady = playWhenReady)
+            val result = created.loadNetwork(resolved.uri, options)
+            if (result is CommandResult.Rejected) {
+                Log.w("MusicPlayback", "Media load rejected: ${result.failure.code}")
+                return false
+            }
+            val initial = withTimeoutOrNull(12_000L) {
+                created.state.first { state ->
+                    update(state)
+                    state.phase in setOf(PlaybackPhase.PLAYING, PlaybackPhase.PAUSED, PlaybackPhase.FAILED, PlaybackPhase.ENDED)
+                }
+            }
+            if (initial == null) {
+                Log.w("MusicPlayback", "Media source=$sourceIndex candidate=$urlIndex startup timed out")
+                return false
+            }
+            val terminal = if (initial.phase == PlaybackPhase.FAILED || initial.phase == PlaybackPhase.ENDED) initial else {
+                if (sourceIndex > 0 || urlIndex > 0) Log.i("MusicPlayback", "Media source=$sourceIndex candidate=$urlIndex ready")
+                created.state.first { state ->
+                    update(state)
+                    state.phase == PlaybackPhase.FAILED || state.phase == PlaybackPhase.ENDED
+                }
+            }
+            if (terminal.phase == PlaybackPhase.FAILED) Log.w("MusicPlayback", "Media playback failed: ${terminal.failure?.code}")
+            return terminal.phase == PlaybackPhase.ENDED
+        } finally {
+            if (player === created) closePlayer()
         }
     }
 
@@ -1856,7 +1918,7 @@ class MainActivity : FragmentActivity() {
     override fun onDestroy() {
         AppUpdater.dispose(this)
         destroyed = true; ++generation; ++playbackGeneration; prepared = false
-        playbackStartJob?.cancel(); observeJob?.cancel(); closePlayer(); playbackScope.cancel()
+        playbackStartJob?.cancel(); closePlayer(); playbackScope.cancel()
         workers.shutdownNow(); accountWorker.shutdownNow(); main.removeCallbacksAndMessages(null)
         super.onDestroy()
     }
