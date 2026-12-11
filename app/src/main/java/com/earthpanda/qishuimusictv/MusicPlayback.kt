@@ -35,6 +35,7 @@ internal object MusicPlayback {
     private val foregroundOwners = mutableSetOf<Any>()
     private val backgroundPause = Runnable { if (!allowed) setPlaying(false) }
     private var desktopOwner: Any? = null
+    private var backgroundOwner: Any? = null
     private var request: Job? = null
     private var chartPreparation: Job? = null
     private var lyricsRequest: Job? = null
@@ -50,8 +51,11 @@ internal object MusicPlayback {
         private set
     private var preparedAt = -60_000L
     private var playRequested = false
+    val playbackRequested: Boolean get() = playRequested
+    val wantsPlayback: Boolean get() = startingRequested || playRequested
     val changes = MutableStateFlow(0L)
-    private val allowed: Boolean get() = foregroundOwners.isNotEmpty() || desktopOwner != null
+    private val allowed: Boolean
+        get() = foregroundOwners.isNotEmpty() || desktopOwner != null || backgroundOwner != null
     var generation = 0
         private set
     var song: Track? = null
@@ -83,14 +87,26 @@ internal object MusicPlayback {
         if (!allowed) main.postDelayed(backgroundPause, 900)
     }
 
-    fun desktop(owner: Any, active: Boolean) {
+    fun background(owner: Any, active: Boolean) {
+        if (active) {
+            backgroundOwner = owner
+            main.removeCallbacks(backgroundPause)
+        } else if (backgroundOwner === owner) {
+            backgroundOwner = null
+            if (!allowed) main.postDelayed(backgroundPause, 900)
+        }
+    }
+
+    fun desktop(owner: Any, active: Boolean, keepPlaying: Boolean = false) {
         if (active) {
             desktopOwner = owner
             main.removeCallbacks(backgroundPause)
         } else if (desktopOwner === owner) {
             desktopOwner = null
-            cancelStartingRequest()
-            if (!allowed) setPlaying(false)
+            if (!keepPlaying) {
+                cancelStartingRequest()
+                if (!allowed) setPlaying(false)
+            }
         }
     }
 

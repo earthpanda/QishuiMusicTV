@@ -2,6 +2,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <queries>
         <intent>
             <action android:name="android.intent.action.MAIN" />
@@ -38,7 +40,10 @@
             <meta-data android:name="com.gentv.tv.home.CONTENT_SERVICE" android:value=".MusicContentService" />
             <meta-data android:name="com.gentv.tv.home.MUSIC_PLAYER_DEFAULT" android:resource="@xml/music_player_default" />
         </activity>
-        <service android:name=".MusicContentService" android:exported="true">
+        <service
+            android:name=".MusicContentService"
+            android:exported="true"
+            android:foregroundServiceType="mediaPlayback">
             <intent-filter>
                 <action android:name="com.gentv.tv.home.BIND_CONTENT" />
             </intent-filter>

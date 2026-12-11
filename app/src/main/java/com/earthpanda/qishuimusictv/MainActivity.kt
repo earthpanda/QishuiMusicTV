@@ -354,43 +354,36 @@ class MainActivity : FragmentActivity() {
         val center = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; clipChildren = false; clipToPadding = false }
         val controls = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; clipChildren = false; clipToPadding = false }
         seekBar = createSeekBar().apply { id = View.generateViewId() }
-        fun footerControl(icon: Int, description: String, action: () -> Unit): TextView = label("", 17, TEXT, true).apply {
-            gravity = Gravity.CENTER
-            setCompoundDrawablesWithIntrinsicBounds(0, icon, 0, 0)
-            compoundDrawableTintList = ColorStateList(
-                arrayOf(focusedState, defaultState),
-                intArrayOf(ACCENT, TEXT),
-            )
-            contentDescription = description
-            isFocusable = false
+        fun footerControl(title: String, action: () -> Unit): TextView = label(title, 17, TEXT, true).apply {
+            gravity = Gravity.CENTER; isFocusable = false
             setOnClickListener { action() }
             setOnFocusChangeListener { _, focused ->
-                compoundDrawableTintList = ColorStateList.valueOf(if (focused) ACCENT else TEXT)
+                setTextColor(if (focused) ACCENT else TEXT)
                 animate().scaleX(if (focused) 1.18f else 1f).scaleY(if (focused) 1.18f else 1f).setDuration(120).start()
             }
             nextFocusDownId = seekBar!!.id
             controls.addView(this, LinearLayout.LayoutParams(pt(40), pt(40)))
         }
-        footerPrevious = footerControl(R.drawable.ic_media_previous, "上一首") { step(-1) }.apply { id = View.generateViewId() }
+        footerPrevious = footerControl("|◀") { step(-1) }.apply { contentDescription = "上一首"; id = View.generateViewId() }
         footerPrevious.nextFocusLeftId = footerFavorite.id
         footerFavorite.nextFocusLeftId = nowPlaying.id
         footerFavorite.nextFocusRightId = footerPrevious.id
         footerFavorite.nextFocusDownId = seekBar!!.id
         controls.addView(View(this), LinearLayout.LayoutParams(pt(14), pt(1)))
-        footerPlay = footerControl(R.drawable.ic_media_play, "播放") { togglePlayback() }.apply { id = View.generateViewId() }
+        footerPlay = footerControl("▶") { togglePlayback() }.apply { id = View.generateViewId() }
         tabs[Tab.SETTINGS]?.nextFocusDownId = footerPlay.id
         fun stylePlayButton(focused: Boolean) {
             footerPlay.background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL; setColor(if (focused) ACCENT else Color.WHITE)
             }
-            footerPlay.compoundDrawableTintList = ColorStateList.valueOf(Color.BLACK)
+            footerPlay.setTextColor(Color.BLACK)
             footerPlay.animate().scaleX(if (focused) 1.13f else 1f).scaleY(if (focused) 1.13f else 1f).setDuration(120).start()
         }
         footerPlay.setOnFocusChangeListener { _, focused -> stylePlayButton(focused) }
         stylePlayButton(false)
         seekBar?.nextFocusUpId = footerPlay.id
         controls.addView(View(this), LinearLayout.LayoutParams(pt(14), pt(1)))
-        footerNext = footerControl(R.drawable.ic_media_next, "下一首") { step(1) }.apply { id = View.generateViewId() }
+        footerNext = footerControl("▶|") { step(1) }.apply { contentDescription = "下一首"; id = View.generateViewId() }
         footerNext.nextFocusRightId = footerNext.id
         center.addView(controls, LinearLayout.LayoutParams(-1, pt(40)))
         val timeline = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
@@ -1549,13 +1542,7 @@ class MainActivity : FragmentActivity() {
         if (queueOverlay.visibility == View.VISIBLE) queueAdapter.setPlaying(playing)
         updateSongListPlayback(playing)
         if (::footerPlay.isInitialized) {
-            footerPlay.setCompoundDrawablesWithIntrinsicBounds(
-                0,
-                if (playing) R.drawable.ic_media_pause else R.drawable.ic_media_play,
-                0,
-                0,
-            )
-            footerPlay.compoundDrawableTintList = ColorStateList.valueOf(Color.BLACK)
+            footerPlay.text = if (playing) "Ⅱ" else "▶"
             footerPlay.contentDescription = if (playing) "暂停" else "播放"
         }
         val actualPos = state?.positionMs ?: 0
