@@ -131,11 +131,14 @@ internal object MusicPlayback {
         playRequested = true
         ensurePlaybackService()
         note = ""
-        lyrics = emptyList()
-        lyricOffsetMs = null
+        val keepPreparedLyrics = lyricsTrackId == track.id && lyrics.isNotEmpty()
+        if (!keepPreparedLyrics) {
+            lyrics = emptyList()
+            lyricOffsetMs = null
+        }
         playbackLoading = true
         playbackFailed = false
-        lyricsLoading = true
+        lyricsLoading = !keepPreparedLyrics
         val token = ++generation
         request?.cancel()
         closePlayer()
@@ -147,6 +150,12 @@ internal object MusicPlayback {
         if (desktopOwner == null) return
         if (song != null) {
             startingUnavailable = false
+            publish()
+            return
+        }
+        if (startingQueue.isNotEmpty()) {
+            startingUnavailable = false
+            startingTrack?.let(::prepareLyrics)
             publish()
             return
         }
