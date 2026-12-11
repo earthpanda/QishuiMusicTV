@@ -1,17 +1,11 @@
 package com.earthpanda.qishuimusictv
 
 import android.app.Service
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
@@ -49,10 +43,6 @@ class MusicContentService : Service() {
     private var artworkTrack: Track? = null
     private var artwork: Uri? = null
     private var artworkPending = false
-    private var foreground = false
-    private var started = false
-    private var startRequestFailed = false
-    private var lastNotificationKey: String? = null
     private val expire = Runnable {
         MusicPlayback.desktop(this, false, MusicPlayback.wantsPlayback)
         if (!bound && !MusicPlayback.wantsPlayback) stopSelf()
@@ -70,30 +60,23 @@ class MusicContentService : Service() {
     override fun onCreate() {
         super.onCreate()
         MusicPlayback.initialize(this)
-        runCatching {
-            notificationManager().createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, getString(R.string.app_name), NotificationManager.IMPORTANCE_LOW),
-            )
-        }.onFailure { Log.w(TAG, "notification channel unavailable: ${it.javaClass.simpleName}") }
         scope.launch {
             MusicPlayback.changes.collect {
-                runCatching { updatePlaybackNotification() }
-                    .onFailure { Log.w(TAG, "foreground update failed: ${it.javaClass.simpleName}") }
                 runCatching { sendState() }
-                    .onFailure { Log.w(TAG, "state update failed: ${it.javaClass.simpleName}") }
+                    .onFailure { Log.w("MusicContentService", "state update failed: ${it.javaClass.simpleName}") }
             }
         }
     }
 
     override fun onBind(intent: Intent): IBinder? {
         if (intent.action != "com.gentv.tv.home.BIND_CONTENT") return null
+        Log.i(TAG, "Content host connected")
         bound = true
         return messenger.binder
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_NOT_STICKY
-
     override fun onUnbind(intent: Intent): Boolean {
+        Log.i(TAG, "Content host disconnected")
         bound = false
         val keepPlaying = MusicPlayback.wantsPlayback
         clearSession(cancelStarting = !keepPlaying)
@@ -107,9 +90,6 @@ class MusicContentService : Service() {
 
     override fun onDestroy() {
         clearSession()
-        if (foreground) stopForeground(STOP_FOREGROUND_REMOVE)
-        foreground = false
-        MusicPlayback.background(this, false)
         scope.cancel()
         MusicPlayback.desktop(this, false)
         super.onDestroy()
@@ -118,14 +98,21 @@ class MusicContentService : Service() {
     private fun receive(message: Message): Boolean {
         if (!bound) return true
         try {
-            val host = defaultHome(message.sendingUid) ?: return true
+            val host = homeHost(message.sendingUid) ?: run {
+                Log.w(TAG, "Content host rejected")
+                return true
+            }
             val data = message.data
             if (message.what == 1) {
                 val target = ComponentName.unflattenFromString(data.getString("component").orEmpty())
-                if (data.getInt("protocolMajor") != 1 || target != ComponentName(this, MainActivity::class.java)) return true
+                if (data.getInt("protocolMajor") != 1 || target != ComponentName(this, MainActivity::class.java)) {
+                    Log.w(TAG, "Content request rejected")
+                    return true
+                }
                 val callback = message.replyTo ?: return true
                 val music = data.getInt("musicPlayer") == 1
                 session = Session(message.sendingUid, host, message.arg1, callback, music, music && data.getInt("musicSeek") == 1)
+                Log.i(TAG, "Content session accepted music=$music")
                 lastState = null
                 main.removeCallbacks(expire)
                 MusicPlayback.desktop(this, music)
@@ -144,79 +131,12 @@ class MusicContentService : Service() {
                     "seek" -> MusicPlayback.seek(data.getInt("position", 0).coerceAtLeast(0) * 1_000L)
                 }
             }
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            Log.w(TAG, "Content message failed: ${error.javaClass.simpleName}")
             detachHost()
         }
         return true
     }
-
-    private fun updatePlaybackNotification() {
-        val wantsPlayback = MusicPlayback.wantsPlayback && !MusicPlayback.playbackFailed
-        if (!wantsPlayback) {
-            if (foreground) {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                MusicPlayback.background(this, false)
-                foreground = false
-                startRequestFailed = false
-                lastNotificationKey = null
-                if (!bound && session == null) stopSelf()
-            }
-            return
-        }
-        val track = MusicPlayback.currentTrack
-        val key = buildString {
-            append(track?.id.orEmpty())
-            append('|').append(track?.title.orEmpty())
-            append('|').append(track?.artistName.orEmpty())
-        }
-        if (foreground && key == lastNotificationKey) return
-        val open = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java).addFlags(
-                Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP,
-            ),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        val notification = Notification.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_media_play)
-            .setContentTitle(track?.title?.ifBlank { null } ?: getString(R.string.music_home_loading))
-            .setContentText(track?.artistName?.ifBlank { null } ?: getString(R.string.app_name))
-            .setContentIntent(open)
-            .setCategory(Notification.CATEGORY_TRANSPORT)
-            .setVisibility(Notification.VISIBILITY_PUBLIC)
-            .setOnlyAlertOnce(true)
-            .setOngoing(true)
-            .setShowWhen(false)
-            .build()
-        if (!foreground) {
-            try {
-                if (Build.VERSION.SDK_INT >= 29) {
-                    startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
-                } else {
-                    startForeground(NOTIFICATION_ID, notification)
-                }
-                foreground = true
-                MusicPlayback.background(this, true)
-            } catch (error: RuntimeException) {
-                Log.w(TAG, "foreground notification rejected: ${error.javaClass.simpleName}")
-                MusicPlayback.background(this, false)
-                return
-            }
-        }
-        if (!started && !startRequestFailed) {
-            try {
-                startForegroundService(Intent(this, MusicContentService::class.java))
-                started = true
-            } catch (error: RuntimeException) {
-                startRequestFailed = true
-                Log.w(TAG, "started service rejected: ${error.javaClass.simpleName}")
-            }
-        }
-        lastNotificationKey = key
-    }
-
-    private fun notificationManager() = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
 
     private fun detachHost() {
         val keepPlaying = MusicPlayback.wantsPlayback
@@ -224,11 +144,13 @@ class MusicContentService : Service() {
         MusicPlayback.desktop(this, false, keepPlaying)
     }
 
-    private fun defaultHome(uid: Int): String? {
+    private fun homeHost(uid: Int): String? {
         if (uid < 0) return null
         val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
-        val info = packageManager.resolveActivity(home, PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo
-        return info?.takeIf { it.applicationInfo.uid == uid }?.packageName
+        return packageManager.queryIntentActivities(home, 0)
+            .firstOrNull { it.activityInfo.applicationInfo.uid == uid }
+            ?.activityInfo
+            ?.packageName
     }
 
     private fun snapshot(music: Boolean): String {
@@ -362,7 +284,8 @@ class MusicContentService : Service() {
                 arg1 = active.token
                 data = Bundle().apply { putString(key, value) }
             })
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            Log.w(TAG, "Content callback failed: ${error.javaClass.simpleName}")
             detachHost()
         }
     }
@@ -380,7 +303,5 @@ class MusicContentService : Service() {
 
     private companion object {
         const val TAG = "MusicContentService"
-        const val CHANNEL_ID = "music-playback"
-        const val NOTIFICATION_ID = 1
     }
 }

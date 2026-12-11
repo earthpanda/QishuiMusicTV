@@ -1,6 +1,7 @@
 package com.earthpanda.qishuimusictv
 
 import android.content.Context
+import android.content.Intent
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -81,6 +82,15 @@ internal object MusicPlayback {
         app = context.applicationContext
     }
 
+    private fun ensurePlaybackService() {
+        if (!::app.isInitialized) return
+        try {
+            app.startForegroundService(Intent(app, MusicPlaybackService::class.java))
+        } catch (error: RuntimeException) {
+            Log.w("MusicPlayback", "Playback service start rejected: ${error.javaClass.simpleName}")
+        }
+    }
+
     fun foreground(owner: Any, visible: Boolean) {
         if (visible) foregroundOwners.add(owner) else foregroundOwners.remove(owner)
         main.removeCallbacks(backgroundPause)
@@ -119,6 +129,7 @@ internal object MusicPlayback {
         if (newQueue != null) queue = newQueue
         song = track
         playRequested = true
+        ensurePlaybackService()
         note = ""
         lyrics = emptyList()
         lyricOffsetMs = null
@@ -133,26 +144,54 @@ internal object MusicPlayback {
     }
 
     fun prepareStartingQueue() {
-        if (desktopOwner == null || song != null) return
+        if (desktopOwner == null) return
+        if (song != null) {
+            startingUnavailable = false
+            publish()
+            return
+        }
+        if (queue.isNotEmpty()) {
+            startingQueue = queue
+            startingIndex = 0
+            startingUnavailable = false
+            preparedAt = SystemClock.elapsedRealtime()
+            startingTrack?.let(::prepareLyrics)
+            publish()
+            return
+        }
         if (chartPreparation?.isActive == true) return
         if (SystemClock.elapsedRealtime() - preparedAt < 60_000L) {
             startingTrack?.let(::prepareLyrics)
             return
         }
         chartPreparation = scope.launch {
-            val tracks = runInterruptible(Dispatchers.IO) {
+            val chartTracks = runInterruptible(Dispatchers.IO) {
                 repo.charts.take(2).firstNotNullOfOrNull { chart ->
                     try {
                         repo.chart(chart.id).takeIf { it.isNotEmpty() }
-                    } catch (_: Exception) {
+                    } catch (error: Exception) {
+                        Log.w("MusicPlayback", "Starting chart ${chart.id} failed: ${error.javaClass.simpleName}")
                         null
                     }
                 }.orEmpty()
             }
+            val tracks = chartTracks.ifEmpty {
+                try {
+                    runInterruptible(Dispatchers.IO) { repo.feed(null) }
+                } catch (error: Exception) {
+                    Log.w("MusicPlayback", "Starting queue fallback failed: ${error.javaClass.simpleName}")
+                    emptyList()
+                }
+            }
             startingQueue = tracks
             startingIndex = 0
             startingUnavailable = tracks.isEmpty()
-            if (tracks.isNotEmpty()) preparedAt = SystemClock.elapsedRealtime()
+            if (tracks.isNotEmpty()) {
+                preparedAt = SystemClock.elapsedRealtime()
+                Log.i("MusicPlayback", "Starting queue ready: ${tracks.size} tracks")
+            } else {
+                Log.w("MusicPlayback", "Starting queue unavailable after chart and recommendation fallback")
+            }
             val first = startingTrack
             if (startingRequested && desktopOwner != null && song == null && first != null) {
                 play(first, tracks)
@@ -215,6 +254,7 @@ internal object MusicPlayback {
         if (startingRequested) return
         startingRequested = true
         startingUnavailable = false
+        ensurePlaybackService()
         prepareStartingQueue()
         publish()
     }
@@ -255,6 +295,7 @@ internal object MusicPlayback {
     fun setPlaying(play: Boolean) {
         if (play && !allowed) return
         playRequested = play
+        if (play && song != null) ensurePlaybackService()
         val active = player
         if (!play) {
             active?.pause()
