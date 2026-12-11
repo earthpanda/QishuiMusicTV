@@ -5,7 +5,10 @@ import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.net.ConnectivityManager
 import android.net.Uri
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
@@ -43,6 +46,8 @@ class MusicContentService : Service() {
     private var artworkTrack: Track? = null
     private var artwork: Uri? = null
     private var artworkPending = false
+    private var artworkRetryTrackId: String? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private val expire = Runnable {
         MusicPlayback.desktop(this, false, MusicPlayback.wantsPlayback)
         if (!bound && !MusicPlayback.wantsPlayback) stopSelf()
@@ -60,6 +65,7 @@ class MusicContentService : Service() {
     override fun onCreate() {
         super.onCreate()
         MusicPlayback.initialize(this)
+        registerNetworkRecovery()
         scope.launch {
             MusicPlayback.changes.collect {
                 runCatching { sendState() }
@@ -90,6 +96,10 @@ class MusicContentService : Service() {
 
     override fun onDestroy() {
         clearSession()
+        networkCallback?.let { callback ->
+            runCatching { connectivityManager().unregisterNetworkCallback(callback) }
+        }
+        networkCallback = null
         scope.cancel()
         MusicPlayback.desktop(this, false)
         super.onDestroy()
@@ -229,11 +239,15 @@ class MusicContentService : Service() {
     private fun updateArtwork(track: Track?) {
         artworkJob?.cancel()
         artworkTrack = track
+        if (artworkRetryTrackId != track?.id) artworkRetryTrackId = null
         artwork?.let { revokeUriPermission(it, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
         artwork = null
         val candidates = listOfNotNull(track?.largeCover, track?.cover).filter { it.startsWith("https://") }.distinct()
         artworkPending = candidates.isNotEmpty()
-        if (!artworkPending) return
+        if (!artworkPending) {
+            artworkRetryTrackId = null
+            return
+        }
         artworkJob = scope.launch {
             val file = try {
                 runInterruptible(Dispatchers.IO) {
@@ -251,12 +265,14 @@ class MusicContentService : Service() {
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {
+            } catch (error: Exception) {
+                Log.w(TAG, "Artwork download failed: ${error.javaClass.simpleName}")
                 null
             }
             if (artworkTrack == track) {
                 artworkPending = false
                 artwork = file?.let { FileProvider.getUriForFile(this@MusicContentService, "$packageName.artwork", it) }
+                artworkRetryTrackId = if (artwork == null && candidates.isNotEmpty()) track?.id else null
                 sendState()
             }
         }
@@ -267,7 +283,8 @@ class MusicContentService : Service() {
         val image = glide.asBitmap().load(url).downsample(DownsampleStrategy.AT_MOST).submit(720, 720)
         return try {
             target.outputStream().use { image.get().compress(Bitmap.CompressFormat.JPEG, 94, it) }
-        } catch (_: ExecutionException) {
+        } catch (error: ExecutionException) {
+            Log.w(TAG, "Artwork request failed: ${error.cause?.javaClass?.simpleName ?: error.javaClass.simpleName}")
             false
         } finally {
             main.post { glide.clear(image) }
@@ -297,9 +314,42 @@ class MusicContentService : Service() {
         artworkJob?.cancel()
         artworkTrack = null
         artworkPending = false
+        artworkRetryTrackId = null
         artwork?.let { revokeUriPermission(it, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
         artwork = null
     }
+
+    private fun registerNetworkRecovery() {
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                main.post(::retryMissingArtwork)
+            }
+
+            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                if (capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                    main.post(::retryMissingArtwork)
+                }
+            }
+        }
+        try {
+            connectivityManager().registerDefaultNetworkCallback(callback)
+            networkCallback = callback
+        } catch (error: RuntimeException) {
+            Log.w(TAG, "Network recovery unavailable: ${error.javaClass.simpleName}")
+        }
+    }
+
+    private fun retryMissingArtwork() {
+        session?.takeIf { it.music } ?: return
+        val track = MusicPlayback.currentTrack ?: return
+        if (artwork != null || artworkRetryTrackId != track.id) return
+        artworkTrack = null
+        updateArtwork(track)
+        sendState()
+    }
+
+    private fun connectivityManager() =
+        getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
 
     private companion object {
         const val TAG = "MusicContentService"

@@ -23,6 +23,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
@@ -95,6 +96,7 @@ class MainActivity : FragmentActivity() {
     private lateinit var footerArtist: TextView
     private lateinit var footerCover: ImageView
     private lateinit var footerPlay: TextView
+    private lateinit var footerPlayLoading: ProgressBar
     private lateinit var footerPrevious: TextView
     private lateinit var footerNext: TextView
     private lateinit var footerFavorite: ImageView
@@ -354,7 +356,7 @@ class MainActivity : FragmentActivity() {
         val center = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; clipChildren = false; clipToPadding = false }
         val controls = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; clipChildren = false; clipToPadding = false }
         seekBar = createSeekBar().apply { id = View.generateViewId() }
-        fun footerControl(title: String, action: () -> Unit): TextView = label(title, 17, TEXT, true).apply {
+        fun footerControl(title: String, addToControls: Boolean = true, action: () -> Unit): TextView = label(title, 17, TEXT, true).apply {
             gravity = Gravity.CENTER; isFocusable = false
             setOnClickListener { action() }
             setOnFocusChangeListener { _, focused ->
@@ -362,7 +364,7 @@ class MainActivity : FragmentActivity() {
                 animate().scaleX(if (focused) 1.18f else 1f).scaleY(if (focused) 1.18f else 1f).setDuration(120).start()
             }
             nextFocusDownId = seekBar!!.id
-            controls.addView(this, LinearLayout.LayoutParams(pt(40), pt(40)))
+            if (addToControls) controls.addView(this, LinearLayout.LayoutParams(pt(40), pt(40)))
         }
         footerPrevious = footerControl("|◀") { step(-1) }.apply { contentDescription = "上一首"; id = View.generateViewId() }
         footerPrevious.nextFocusLeftId = footerFavorite.id
@@ -370,7 +372,19 @@ class MainActivity : FragmentActivity() {
         footerFavorite.nextFocusRightId = footerPrevious.id
         footerFavorite.nextFocusDownId = seekBar!!.id
         controls.addView(View(this), LinearLayout.LayoutParams(pt(14), pt(1)))
-        footerPlay = footerControl("▶") { togglePlayback() }.apply { id = View.generateViewId() }
+        footerPlay = footerControl("▶", addToControls = false) { togglePlayback() }.apply { id = View.generateViewId() }
+        footerPlayLoading = ProgressBar(this).apply {
+            indeterminateTintList = ColorStateList.valueOf(Color.BLACK)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            isClickable = false
+            isFocusable = false
+            visibility = View.GONE
+        }
+        val playSlot = FrameLayout(this).apply {
+            addView(footerPlay, FrameLayout.LayoutParams(-1, -1))
+            addView(footerPlayLoading, FrameLayout.LayoutParams(pt(22), pt(22), Gravity.CENTER))
+        }
+        controls.addView(playSlot, LinearLayout.LayoutParams(pt(40), pt(40)))
         tabs[Tab.SETTINGS]?.nextFocusDownId = footerPlay.id
         fun stylePlayButton(focused: Boolean) {
             footerPlay.background = GradientDrawable().apply {
@@ -1539,11 +1553,15 @@ class MainActivity : FragmentActivity() {
             nowPlaying.isFocusable = hasSong
         }
         val playing = state?.phase == PlaybackPhase.PLAYING
+        val starting = playbackLoading && MusicPlayback.wantsPlayback
         if (queueOverlay.visibility == View.VISIBLE) queueAdapter.setPlaying(playing)
         updateSongListPlayback(playing)
         if (::footerPlay.isInitialized) {
-            footerPlay.text = if (playing) "Ⅱ" else "▶"
-            footerPlay.contentDescription = if (playing) "暂停" else "播放"
+            footerPlay.text = if (starting) "" else if (playing) "Ⅱ" else "▶"
+            footerPlay.contentDescription = if (starting) "正在加载" else if (playing) "暂停" else "播放"
+            if (::footerPlayLoading.isInitialized) {
+                footerPlayLoading.visibility = if (starting) View.VISIBLE else View.GONE
+            }
         }
         val actualPos = state?.positionMs ?: 0
         val duration = state?.durationMs?.takeIf { it > 0 }
