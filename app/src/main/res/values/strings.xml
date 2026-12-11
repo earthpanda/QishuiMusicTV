@@ -6,4 +6,14 @@
     <string name="press_back_up">按返回键回到上一级</string>
     <string name="details_guide">按左选择歌曲信息，按确定查看详情</string>
     <string name="details_guide_selected">按确定查看播放详情</string>
+    <string name="music_home_empty">暂无播放</string>
+    <string name="music_home_start">开始</string>
+    <string name="music_home_open">排行榜</string>
+    <string name="music_home_loading">正在加载音乐…</string>
+    <string name="music_home_unavailable">暂时无法播放，请重试</string>
+    <string name="music_home_play">播放</string>
+    <string name="music_home_pause">暂停</string>
+    <string name="music_home_previous">上一首</string>
+    <string name="music_home_next">下一首</string>
+    <string name="music_home_no_lyrics">暂无歌词</string>
 </resources>

@@ -12,7 +12,7 @@ import java.util.concurrent.ConcurrentHashMap
 internal data class Artist(val id: String, val name: String, val image: String, val count: Int = 0)
 internal data class Track(
     val id: String, val title: String, val artists: List<Artist>, val cover: String,
-    val durationMs: Long, val vip: Boolean,
+    val durationMs: Long, val vip: Boolean, val largeCover: String = cover,
 ) {
     val artistName: String get() = artists.joinToString(" / ") { it.name }.ifBlank { "未知歌手" }
 }
@@ -309,18 +309,20 @@ internal class SodaRepository {
             val name = item.optString("name")
             if (name.isBlank()) null else Artist(item.optString("id"), name, image(item.optJSONObject("url_avatar")))
         }
-        return Track(id, title, artists, image(value.optJSONObject("album")?.optJSONObject("url_cover")),
-            value.optLong("duration"), value.optJSONObject("label_info")?.optBoolean("only_vip_playable") == true)
+        val cover = value.optJSONObject("album")?.optJSONObject("url_cover")
+        return Track(id, title, artists, image(cover),
+            value.optLong("duration"), value.optJSONObject("label_info")?.optBoolean("only_vip_playable") == true,
+            largeCover = image(cover, 720))
     }
 
-    private fun image(value: JSONObject?): String {
+    private fun image(value: JSONObject?, size: Int = 300): String {
         if (value == null) return ""
         val uri = value.optString("uri")
         val root = value.optJSONArray("urls")?.optString(0).orEmpty()
         if (root.isBlank()) return ""
         if (uri.isBlank() || root.contains(uri) || !root.endsWith('/')) return root
         val template = value.optString("template_prefix")
-        return if (template.isBlank()) "$root$uri~c5_300x300.jpg" else "$root$uri~$template-resize:300:300.jpg"
+        return if (template.isBlank()) "$root$uri~c5_${size}x${size}.jpg" else "$root$uri~$template-resize:$size:$size.jpg"
     }
 
     private fun encode(value: String) = URLEncoder.encode(value, "UTF-8")

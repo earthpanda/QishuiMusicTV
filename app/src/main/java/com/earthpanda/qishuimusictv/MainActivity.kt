@@ -35,24 +35,12 @@ import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.RecyclerView
 import com.bumptech.glide.Glide
 import com.example.appupdater.AppUpdater
-import com.ai.playback.AndroidPlayer
 import com.ai.playback.CommandResult
-import com.ai.playback.NetworkRedirectResolver
-import com.ai.playback.NetworkRedirectResult
-import com.ai.playback.PlaybackOptions
 import com.ai.playback.PlaybackPhase
-import com.ai.playback.PlaybackSnapshot
 import com.ai.playback.SeekMode
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runInterruptible
-import kotlinx.coroutines.withTimeoutOrNull
 import java.lang.ref.WeakReference
 import java.util.concurrent.Executors
 
@@ -65,7 +53,6 @@ private const val UPDATE_REPOSITORY = "earthpanda/QishuiMusicTV"
 private const val SIDEBAR_TAB_DELAY_MS = 200L
 private enum class SearchKind(val title: String) { ALL("综合"), TRACK("歌曲"), ARTIST("歌手"), ALBUM("专辑"), PLAYLIST("歌单") }
 private data class Screen(val title: String, val subtitle: String, val rows: List<MusicRow>, val retry: (() -> Unit)? = null)
-private data class Lyric(val atMs: Long, val text: String)
 private data class RemoteSeek(val keyCode: Int, val downTime: Long, val originMs: Long, val durationMs: Long, val generation: Int)
 
 class MainActivity : FragmentActivity() {
@@ -135,7 +122,7 @@ class MainActivity : FragmentActivity() {
     private val favoritesActionId = View.generateViewId()
     private var activeTab = Tab.HOME
     private var generation = 0
-    private var playbackGeneration = 0
+    private val playbackGeneration get() = MusicPlayback.generation
     private var destroyed = false
     private var inPlayer = false
     private var inSubpage = false
@@ -151,17 +138,15 @@ class MainActivity : FragmentActivity() {
     private var selectedChart = 0
     private var chartTabs: HorizontalGridView? = null
     private var searchTabs: HorizontalGridView? = null
-    private var currentSong: Track? = null
-    private var queue: List<Track> = emptyList()
-    private var player: AndroidPlayer? = null
-    private val playbackScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private var playbackStartJob: Job? = null
-    private var prepared = false
-    private var playbackLoading = false
-    private var lyricsLoading = false
-    private var note = ""
-    private var lyrics: List<Lyric> = emptyList()
-    private var lyricOffsetMs: Long? = null
+    private val currentSong get() = MusicPlayback.song
+    private val queue get() = MusicPlayback.queue
+    private val player get() = MusicPlayback.player
+    private val playbackLoading get() = MusicPlayback.playbackLoading
+    private var shownTrack: Track? = null
+    private var shownLyrics: List<Lyric>? = null
+    private var shownGeneration = -1
+    private var playbackObserver: Job? = null
+    private var seekError: String? = null
     private var seekBar: SeekBar? = null
     private var seekPreviewMs: Long? = null
     private var seekPendingMs: Long? = null
@@ -188,6 +173,7 @@ class MainActivity : FragmentActivity() {
         window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
             View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
             View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+        MusicPlayback.initialize(this)
         buildShell()
         lifecycleScope.launch(Dispatchers.IO) { AppUpdater.cleanupInstalled(applicationContext) }
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -206,8 +192,25 @@ class MainActivity : FragmentActivity() {
                 isEnabled = true
             }
         })
-        openTab(Tab.HOME)
-        tabs[Tab.HOME]?.requestFocus()
+        if (!openContentAction(intent)) {
+            openTab(Tab.HOME)
+            tabs[Tab.HOME]?.requestFocus()
+        }
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        openContentAction(intent)
+    }
+
+    private fun openContentAction(intent: android.content.Intent): Boolean {
+        if (intent.action != android.content.Intent.ACTION_VIEW ||
+            intent.getStringExtra("com.gentv.tv.home.ACTION_ID") != "hot-chart") return false
+        if (inPlayer) leavePlayer()
+        openTab(Tab.CHARTS)
+        tabs[Tab.CHARTS]?.requestFocus()
+        return true
     }
 
     private fun buildShell() {
@@ -351,35 +354,43 @@ class MainActivity : FragmentActivity() {
         val center = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; clipChildren = false; clipToPadding = false }
         val controls = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; clipChildren = false; clipToPadding = false }
         seekBar = createSeekBar().apply { id = View.generateViewId() }
-        fun footerControl(title: String, action: () -> Unit): TextView = label(title, 17, TEXT, true).apply {
-            gravity = Gravity.CENTER; isFocusable = false; setOnClickListener { action() }
+        fun footerControl(icon: Int, description: String, action: () -> Unit): TextView = label("", 17, TEXT, true).apply {
+            gravity = Gravity.CENTER
+            setCompoundDrawablesWithIntrinsicBounds(0, icon, 0, 0)
+            compoundDrawableTintList = ColorStateList(
+                arrayOf(focusedState, defaultState),
+                intArrayOf(ACCENT, TEXT),
+            )
+            contentDescription = description
+            isFocusable = false
+            setOnClickListener { action() }
             setOnFocusChangeListener { _, focused ->
-                setTextColor(if (focused) ACCENT else TEXT)
+                compoundDrawableTintList = ColorStateList.valueOf(if (focused) ACCENT else TEXT)
                 animate().scaleX(if (focused) 1.18f else 1f).scaleY(if (focused) 1.18f else 1f).setDuration(120).start()
             }
             nextFocusDownId = seekBar!!.id
             controls.addView(this, LinearLayout.LayoutParams(pt(40), pt(40)))
         }
-        footerPrevious = footerControl("|◀") { step(-1) }.apply { contentDescription = "上一首"; id = View.generateViewId() }
+        footerPrevious = footerControl(R.drawable.ic_media_previous, "上一首") { step(-1) }.apply { id = View.generateViewId() }
         footerPrevious.nextFocusLeftId = footerFavorite.id
         footerFavorite.nextFocusLeftId = nowPlaying.id
         footerFavorite.nextFocusRightId = footerPrevious.id
         footerFavorite.nextFocusDownId = seekBar!!.id
         controls.addView(View(this), LinearLayout.LayoutParams(pt(14), pt(1)))
-        footerPlay = footerControl("▶") { togglePlayback() }.apply { id = View.generateViewId() }
+        footerPlay = footerControl(R.drawable.ic_media_play, "播放") { togglePlayback() }.apply { id = View.generateViewId() }
         tabs[Tab.SETTINGS]?.nextFocusDownId = footerPlay.id
         fun stylePlayButton(focused: Boolean) {
             footerPlay.background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL; setColor(if (focused) ACCENT else Color.WHITE)
             }
-            footerPlay.setTextColor(Color.BLACK)
+            footerPlay.compoundDrawableTintList = ColorStateList.valueOf(Color.BLACK)
             footerPlay.animate().scaleX(if (focused) 1.13f else 1f).scaleY(if (focused) 1.13f else 1f).setDuration(120).start()
         }
         footerPlay.setOnFocusChangeListener { _, focused -> stylePlayButton(focused) }
         stylePlayButton(false)
         seekBar?.nextFocusUpId = footerPlay.id
         controls.addView(View(this), LinearLayout.LayoutParams(pt(14), pt(1)))
-        footerNext = footerControl("▶|") { step(1) }.apply { contentDescription = "下一首"; id = View.generateViewId() }
+        footerNext = footerControl(R.drawable.ic_media_next, "下一首") { step(1) }.apply { id = View.generateViewId() }
         footerNext.nextFocusRightId = footerNext.id
         center.addView(controls, LinearLayout.LayoutParams(-1, pt(40)))
         val timeline = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
@@ -1488,179 +1499,43 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun play(song: Track, fromQueue: Boolean = false) {
-        if (!inPlayer && !fromQueue) {
-            queue = (currentGrid?.adapter as? MusicRowsAdapter)?.currentList?.filterIsInstance<MusicRow.Song>()?.map { it.track }.orEmpty()
-            if (queue.none { it.id == song.id }) queue = listOf(song)
-        }
-        main.removeCallbacks(expireSeek)
-        seekPendingMs = null; seekPreviewMs = null
-        cancelSeekPreview()
-        currentSong = song; note = ""; lyrics = emptyList(); lyricOffsetMs = null; prepared = false; playbackLoading = true; lyricsLoading = true
-        refreshFavorite(song)
-        val token = ++playbackGeneration
-        playbackStartJob?.cancel(); playbackStartJob = null
-        closePlayer()
-        if (queueOverlay.visibility == View.VISIBLE) refreshQueue()
-        footerTitle.text = song.title; footerArtist.text = song.artistName
-        nowPlaying.contentDescription = "${song.title}，${song.artistName}"
-        Glide.with(footerCover).clear(footerCover); footerCover.setImageDrawable(null)
-        if (song.cover.isNotBlank()) Glide.with(footerCover).load(song.cover).centerCrop().into(footerCover)
-        playerDetails.setSong(song)
-        if (!fromQueue && !inPlayer) showPlayer() else updatePlayer()
-        playbackStartJob = playbackScope.launch { startStream(song, token) }
+        val newQueue = if (!inPlayer && !fromQueue) {
+            val tracks = (currentGrid?.adapter as? MusicRowsAdapter)?.currentList
+                ?.filterIsInstance<MusicRow.Song>()?.map { it.track }.orEmpty()
+            tracks.takeIf { list -> list.any { it.id == song.id } } ?: listOf(song)
+        } else null
+        MusicPlayback.play(song, newQueue)
+        if (!fromQueue && !inPlayer) showPlayer()
     }
 
-    private suspend fun startStream(song: Track, token: Int) {
-        val attempted = mutableSetOf<String>()
-        var previousStream: Stream? = null
-        var position = 0L
-        var playWhenReady = true
-        for ((sourceIndex, origin) in repo.streamBases.withIndex()) {
-            val stream = try {
-                runInterruptible(Dispatchers.IO) { repo.stream(song, origin) }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                Log.w("MusicPlayback", "Playback info source=$sourceIndex failed: ${error.javaClass.simpleName}")
-                continue
-            }
-            if (destroyed || token != playbackGeneration) return
-            if (previousStream != null && stream != previousStream) {
-                val sameTimeline = stream.preview != null && stream.preview == previousStream.preview &&
-                    stream.lyricOffsetMs != null && stream.lyricOffsetMs == previousStream.lyricOffsetMs &&
-                    stream.durationMs != null && previousStream.durationMs != null &&
-                    kotlin.math.abs(stream.durationMs - previousStream.durationMs) <= 500L
-                if (!sameTimeline) position = 0L
-            }
-            previousStream = stream
-            showStreamLyrics(stream)
-            for ((urlIndex, url) in stream.urls.withIndex()) {
-                if (!attempted.add(url)) continue
-                prepared = false
-                playbackLoading = true
-                updatePlayer()
-                val ended = try {
-                    tryPlayback(url, sourceIndex, urlIndex, position, playWhenReady) { state ->
-                        if (state.phase == PlaybackPhase.PLAYING || state.phase == PlaybackPhase.PAUSED) {
-                            position = state.positionMs
-                            playWhenReady = state.phase == PlaybackPhase.PLAYING
-                        }
-                    }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (error: Exception) {
-                    Log.w("MusicPlayback", "Playback attempt failed: ${error.javaClass.simpleName}")
-                    false
-                }
-                if (ended) {
-                    main.post {
-                        if (!destroyed && token == playbackGeneration) {
-                            val index = queue.indexOfFirst { it.id == song.id }
-                            val next = if (index >= 0) queue[(index + 1) % queue.size] else song
-                            play(next, fromQueue = true)
-                        }
-                    }
-                    return
-                }
-            }
+    private fun syncPlayback() {
+        if (shownGeneration != playbackGeneration) {
+            shownGeneration = playbackGeneration
+            main.removeCallbacks(expireSeek)
+            seekPendingMs = null
+            seekError = null
+            cancelSeekPreview()
+            if (queueOverlay.visibility == View.VISIBLE) refreshQueue()
         }
-        lyricsLoading = false
-        prepared = false
-        playbackLoading = false
-        note = if (attempted.isEmpty()) "暂时无法获取可播放的音频" else "播放失败，请稍后重试"
+        val song = currentSong
+        if (song != null && shownTrack != song) {
+            shownTrack = song
+            shownLyrics = null
+            refreshFavorite(song)
+            footerTitle.text = song.title
+            footerArtist.text = song.artistName
+            nowPlaying.contentDescription = "${song.title}，${song.artistName}"
+            Glide.with(footerCover).clear(footerCover)
+            footerCover.setImageDrawable(null)
+            if (song.cover.isNotBlank()) Glide.with(footerCover).load(song.cover).centerCrop().into(footerCover)
+            playerDetails.setSong(song)
+        }
+        val currentLyrics = MusicPlayback.lyrics
+        if (shownLyrics !== currentLyrics) {
+            shownLyrics = currentLyrics
+            playerDetails.setLyrics(currentLyrics.map { it.text })
+        }
         updatePlayer()
-    }
-
-    private fun showStreamLyrics(stream: Stream) {
-        lyricsLoading = false
-        val offset = stream.lyricOffsetMs
-        lyricOffsetMs = offset
-        val allLyrics = parseLyrics(stream.lyrics)
-        lyrics = if (offset != null && stream.preview == true && stream.durationMs != null) {
-            val first = allLyrics.indexOfLast { it.atMs <= offset }.coerceAtLeast(0)
-            allLyrics.drop(first).takeWhile { it.atMs < offset + stream.durationMs }
-        } else allLyrics
-        playerDetails.setLyrics(lyrics.map { it.text })
-        note = when (stream.preview) {
-            true -> if (offset == null) "试听 · 歌词时间待确认" else "试听"
-            false -> "汽水音乐"
-            null -> "播放时长待确认"
-        }
-    }
-
-    private suspend fun tryPlayback(
-        url: String,
-        sourceIndex: Int,
-        urlIndex: Int,
-        position: Long,
-        playWhenReady: Boolean,
-        onState: (PlaybackSnapshot) -> Unit,
-    ): Boolean {
-        val resolved = withTimeoutOrNull(6_000L) { NetworkRedirectResolver.resolve(url) }
-        if (resolved !is NetworkRedirectResult.Resolved) {
-            val failure = resolved as? NetworkRedirectResult.Failed
-            Log.w("MusicPlayback", "Media source=$sourceIndex candidate=$urlIndex unavailable: ${failure?.reason ?: "timeout"}, status=${failure?.httpStatus}")
-            return false
-        }
-        val created = AndroidPlayer.create(this, videoEnabled = false)
-        player = created
-        fun update(state: PlaybackSnapshot) {
-            prepared = state.phase in setOf(PlaybackPhase.PLAYING, PlaybackPhase.PAUSED, PlaybackPhase.BUFFERING)
-            playbackLoading = state.phase in setOf(PlaybackPhase.IDLE, PlaybackPhase.PREPARING, PlaybackPhase.BUFFERING)
-            onState(state)
-            updatePlayer()
-        }
-        try {
-            val options = PlaybackOptions(startPositionMs = position, playWhenReady = playWhenReady)
-            val result = created.loadNetwork(resolved.uri, options)
-            if (result is CommandResult.Rejected) {
-                Log.w("MusicPlayback", "Media load rejected: ${result.failure.code}")
-                return false
-            }
-            val initial = withTimeoutOrNull(12_000L) {
-                created.state.first { state ->
-                    update(state)
-                    state.phase in setOf(PlaybackPhase.PLAYING, PlaybackPhase.PAUSED, PlaybackPhase.FAILED, PlaybackPhase.ENDED)
-                }
-            }
-            if (initial == null) {
-                Log.w("MusicPlayback", "Media source=$sourceIndex candidate=$urlIndex startup timed out")
-                return false
-            }
-            val terminal = if (initial.phase == PlaybackPhase.FAILED || initial.phase == PlaybackPhase.ENDED) initial else {
-                if (sourceIndex > 0 || urlIndex > 0) Log.i("MusicPlayback", "Media source=$sourceIndex candidate=$urlIndex ready")
-                created.state.first { state ->
-                    update(state)
-                    state.phase == PlaybackPhase.FAILED || state.phase == PlaybackPhase.ENDED
-                }
-            }
-            if (terminal.phase == PlaybackPhase.FAILED) Log.w("MusicPlayback", "Media playback failed: ${terminal.failure?.code}")
-            return terminal.phase == PlaybackPhase.ENDED
-        } finally {
-            if (player === created) closePlayer()
-        }
-    }
-
-    private fun closePlayer() {
-        val active = player ?: return
-        player = null
-        active.close()
-    }
-
-    private fun parseLyrics(raw: String): List<Lyric> {
-        val krc = Regex("^\\[(\\d+),\\d+]\\s*(.*)")
-        val lrc = Regex("^\\[(\\d+):(\\d+)(?:[.:](\\d{1,3}))?]\\s*(.*)")
-        return raw.lineSequence().mapNotNull { line ->
-            val a = krc.find(line)
-            val b = lrc.find(line)
-            val time = when {
-                a != null -> a.groupValues[1].toLongOrNull()
-                b != null -> (b.groupValues[1].toLongOrNull() ?: 0) * 60_000 + (b.groupValues[2].toLongOrNull() ?: 0) * 1_000 + b.groupValues[3].padEnd(3, '0').take(3).toLongOrNull().let { it ?: 0 }
-                else -> null
-            } ?: return@mapNotNull null
-            val words = (a?.groupValues?.get(2) ?: b?.groupValues?.get(4)).orEmpty().replace(Regex("<[^>]*>"), "").trim()
-            if (words.isBlank()) null else Lyric(time, words)
-        }.take(500).sortedBy { it.atMs }.toList()
     }
 
     private fun updatePlayer() {
@@ -1674,7 +1549,13 @@ class MainActivity : FragmentActivity() {
         if (queueOverlay.visibility == View.VISIBLE) queueAdapter.setPlaying(playing)
         updateSongListPlayback(playing)
         if (::footerPlay.isInitialized) {
-            footerPlay.text = if (playing) "Ⅱ" else "▶"
+            footerPlay.setCompoundDrawablesWithIntrinsicBounds(
+                0,
+                if (playing) R.drawable.ic_media_pause else R.drawable.ic_media_play,
+                0,
+                0,
+            )
+            footerPlay.compoundDrawableTintList = ColorStateList.valueOf(Color.BLACK)
             footerPlay.contentDescription = if (playing) "暂停" else "播放"
         }
         val actualPos = state?.positionMs ?: 0
@@ -1695,8 +1576,7 @@ class MainActivity : FragmentActivity() {
             else bar.progress = 0
         }
         if (inPlayer) {
-            val index = lyricOffsetMs?.let { offset -> lyrics.indexOfLast { it.atMs <= actualPos + offset } } ?: -1
-            playerDetails.update(note, lyricsLoading, index)
+            playerDetails.update(seekError ?: MusicPlayback.note, MusicPlayback.lyricsLoading, MusicPlayback.lyricIndex(actualPos))
         }
     }
 
@@ -1801,7 +1681,7 @@ class MainActivity : FragmentActivity() {
         when (val result = active.seekTo(target, SeekMode.ACCURATE)) {
             is CommandResult.Rejected -> {
                 Log.w("MusicPlayback", "Seek rejected: ${result.failure}")
-                note = "当前音频暂时无法调整进度"
+                seekError = "当前音频暂时无法调整进度"
             }
             CommandResult.Accepted -> {
                 seekPendingMs = target
@@ -1872,15 +1752,7 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    private fun togglePlayback() {
-        val active = player
-        if (active == null || active.state.value.phase in setOf(PlaybackPhase.FAILED, PlaybackPhase.ENDED, PlaybackPhase.IDLE)) {
-            if (!playbackLoading) currentSong?.let { play(it, fromQueue = true) }
-            return
-        }
-        if (active.state.value.phase == PlaybackPhase.PLAYING) active.pause() else active.play()
-        updatePlayer()
-    }
+    private fun togglePlayback() = MusicPlayback.toggle()
 
     private fun showPlayer() {
         if (inPlayer || currentSong == null) return
@@ -1897,11 +1769,7 @@ class MainActivity : FragmentActivity() {
         playerDetails.visibility = View.VISIBLE
     }
 
-    private fun step(delta: Int) {
-        val index = queue.indexOfFirst { it.id == currentSong?.id }
-        val next = index + delta
-        if (index >= 0 && next in queue.indices) play(queue[next], fromQueue = true)
-    }
+    private fun step(delta: Int) = MusicPlayback.step(delta)
 
     private fun leavePlayer() {
         inPlayer = false
@@ -1917,10 +1785,15 @@ class MainActivity : FragmentActivity() {
 
     override fun onDestroy() {
         AppUpdater.dispose(this)
-        destroyed = true; ++generation; ++playbackGeneration; prepared = false
-        playbackStartJob?.cancel(); closePlayer(); playbackScope.cancel()
+        destroyed = true; ++generation
         workers.shutdownNow(); accountWorker.shutdownNow(); main.removeCallbacksAndMessages(null)
         super.onDestroy()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        MusicPlayback.foreground(this, true)
+        playbackObserver = lifecycleScope.launch { MusicPlayback.changes.collect { syncPlayback() } }
     }
 
     override fun onResume() {
@@ -1946,6 +1819,9 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onStop() {
+        playbackObserver?.cancel()
+        playbackObserver = null
+        MusicPlayback.foreground(this, false)
         AppUpdater.cancelCheck(this)
         queueAdapter.setPlaying(false)
         updateSongListPlayback(playing = false)

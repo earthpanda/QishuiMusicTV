@@ -2,6 +2,12 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.HOME" />
+        </intent>
+    </queries>
 
     <uses-feature
         android:name="android.software.leanback"
@@ -21,13 +27,29 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTop"
             android:screenOrientation="landscape">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
+            <meta-data android:name="com.gentv.tv.home.PROTOCOL_MAJOR" android:value="1" />
+            <meta-data android:name="com.gentv.tv.home.CONTENT_SERVICE" android:value=".MusicContentService" />
+            <meta-data android:name="com.gentv.tv.home.MUSIC_PLAYER_DEFAULT" android:resource="@xml/music_player_default" />
         </activity>
+        <service android:name=".MusicContentService" android:exported="true">
+            <intent-filter>
+                <action android:name="com.gentv.tv.home.BIND_CONTENT" />
+            </intent-filter>
+        </service>
+        <provider
+            android:name=".MusicArtworkProvider"
+            android:authorities="${applicationId}.artwork"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/music_artwork_paths" />
+        </provider>
     </application>
 
 </manifest>

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<music_player
+    background="@drawable/music_background_default"
+    idleTitle="@string/music_home_empty"
+    start="@string/music_home_start"
+    loading="@string/music_home_loading"
+    unavailable="@string/music_home_unavailable"
+    play="@string/music_home_play"
+    pause="@string/music_home_pause"
+    previous="@string/music_home_previous"
+    next="@string/music_home_next"
+    noLyrics="@string/music_home_no_lyrics" />
